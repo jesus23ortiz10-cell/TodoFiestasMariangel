@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Services\ReceiptOcrService;
 use App\Services\TodoFiestasStore;
 use App\Support\Icons;
 use Carbon\Carbon;
@@ -408,9 +409,8 @@ class SistemaController extends Controller
             }
         }
 
-        $generatedCode = $request->boolean('escanear')
-            ? '770' . random_int(1000000000, 9999999999)
-            : '';
+        $scanMode = $request->boolean('escanear');
+        $scannedCode = trim((string) $request->query('codigo', ''));
 
         return view('modules.inventory', array_merge($shared, [
             'categories' => $categories,
@@ -423,20 +423,70 @@ class SistemaController extends Controller
             'filteredCount' => count($filtered),
             'products' => $paged,
             'editProduct' => $editProduct,
-            'openProductModal' => $request->query('modal') === 'producto' || $editProduct !== null || $generatedCode !== '',
-            'generatedCode' => $generatedCode,
+            'openProductModal' => $request->query('modal') === 'producto' || $editProduct !== null || $scanMode || $scannedCode !== '',
+            'openCategoryModal' => $request->query('modal') === 'categoria',
+            'scanMode' => $scanMode,
+            'scannedCode' => $scannedCode,
         ]));
+    }
+
+    public function saveCategory(Request $request, TodoFiestasStore $store): RedirectResponse
+    {
+        if (!$this->currentUser($request)) {
+            return redirect()->route('auth.login.form');
+        }
+
+        $name = trim((string) $request->input('name', ''));
+        $description = trim((string) $request->input('description', ''));
+
+        if ($name === '') {
+            return redirect()->route('inventory', ['modal' => 'categoria'])
+                ->with('notice', 'Escribe el nombre de la categoría');
+        }
+
+        $result = $store->saveCategory($name, $description);
+        $msg = $result['created']
+            ? 'Categoría "' . $result['name'] . '" añadida correctamente'
+            : 'La categoría "' . $result['name'] . '" ya estaba registrada';
+
+        return redirect()->route('inventory', ['categoria' => $result['name']])
+            ->with('notice', $msg);
     }
 
     public function saveProduct(Request $request, TodoFiestasStore $store): RedirectResponse
     {
         $user = $this->currentUser($request);
         $id = (int) $request->input('id', 0);
+        $code = trim((string) $request->input('code', ''));
+
+        if ($request->boolean('scan_lookup')) {
+            if ($code === '') {
+                return redirect()->route('inventory', array_filter([
+                    'modal' => 'producto',
+                    'editar' => $id ?: null,
+                    'escanear' => 1,
+                ]))->with('notice', 'Pasa el producto por el lector de código de barras');
+            }
+
+            if ($id === 0) {
+                $existing = $store->findProductByCode($code);
+                if ($existing) {
+                    return redirect()->route('inventory', ['editar' => $existing['id']])
+                        ->with('notice', 'Código leído: este producto ya existe en el inventario');
+                }
+            }
+
+            return redirect()->route('inventory', array_filter([
+                'modal' => 'producto',
+                'editar' => $id ?: null,
+                'codigo' => $code,
+            ]))->with('notice', 'Código de barras leído: ' . $code);
+        }
 
         try {
             $store->saveProduct([
                 'id' => $id,
-                'code' => trim((string) $request->input('code', '')),
+                'code' => $code,
                 'name' => trim((string) $request->input('name', '')),
                 'category' => trim((string) $request->input('category', 'Globos')),
                 'price' => $this->parseMoney($request->input('price')),
@@ -444,7 +494,7 @@ class SistemaController extends Controller
                 'min_stock' => max(0, (int) $request->input('min_stock', 5)),
             ], (int) ($user['id'] ?? 0));
         } catch (QueryException) {
-            return redirect()->route('inventory', ['modal' => 'producto'])
+            return redirect()->route('inventory', ['modal' => 'producto', 'codigo' => $code])
                 ->with('notice', 'Ese código de barras ya está registrado en otro producto');
         }
 
@@ -482,23 +532,31 @@ class SistemaController extends Controller
             'received' => 0,
         ]);
 
-        $subtotal = 0;
+        $subtotal = 0.0;
         foreach ($cart as $c) {
-            $subtotal += (int) $c['price'] * (int) $c['qty'];
+            $subtotal += (float) $c['price'] * (int) $c['qty'];
         }
         $discount = (int) ($posOptions['discount'] ?? 0);
-        $finalTotal = max(0, $subtotal - $discount);
-        $received = (int) ($posOptions['received'] ?? 0);
-        $changeAmount = ($received > $finalTotal && $finalTotal > 0) ? ($received - $finalTotal) : 0;
+        $finalTotal = max(0.0, $subtotal - $discount);
+        $received = (float) ($posOptions['received'] ?? 0);
+        $changeAmount = ($received > $finalTotal && $finalTotal > 0) ? ($received - $finalTotal) : 0.0;
+        $missingAmount = ($received > 0 && $received < $finalTotal) ? ($finalTotal - $received) : 0.0;
 
         $allSales = $store->getSales();
         $historySearch = trim((string) $request->query('q', ''));
-        $filteredSales = array_values(array_filter($allSales, function (array $s) use ($historySearch) {
+        $dateFrom = trim((string) $request->query('desde', ''));
+        $dateTo = trim((string) $request->query('hasta', ''));
+        if ($dateFrom !== '' && $dateTo !== '' && $dateFrom > $dateTo) {
+            [$dateFrom, $dateTo] = [$dateTo, $dateFrom];
+        }
+
+        $filteredSales = array_values(array_filter($allSales, function (array $s) use ($historySearch, $dateFrom, $dateTo) {
             $q = mb_strtolower($historySearch);
-            return $q === ''
-                || str_contains(mb_strtolower($s['id']), $q)
-                || str_contains(mb_strtolower($s['customer']), $q)
-                || str_contains(mb_strtolower($s['method']), $q);
+            $matchName = $q === '' || str_contains(mb_strtolower($s['customer']), $q);
+            $saleDate = (string) ($s['iso_date'] ?? '');
+            $matchFrom = $dateFrom === '' || ($saleDate !== '' && $saleDate >= $dateFrom);
+            $matchTo = $dateTo === '' || ($saleDate !== '' && $saleDate <= $dateTo);
+            return $matchName && $matchFrom && $matchTo;
         }));
         $rangeTotal = array_sum(array_map(fn ($s) => (float) ($s['total'] ?? 0), $filteredSales));
 
@@ -513,7 +571,10 @@ class SistemaController extends Controller
             'finalTotal' => $finalTotal,
             'received' => $received,
             'changeAmount' => $changeAmount,
+            'missingAmount' => $missingAmount,
             'historySearch' => $historySearch,
+            'dateFrom' => $dateFrom,
+            'dateTo' => $dateTo,
             'filteredSales' => $filteredSales,
             'rangeTotal' => $rangeTotal,
         ]));
@@ -596,6 +657,10 @@ class SistemaController extends Controller
     public function cartClear(Request $request): RedirectResponse
     {
         $request->session()->put('tfm_cart', []);
+        $pos = (array) $request->session()->get('tfm_pos', []);
+        $pos['receipts'] = [];
+        $pos['received'] = 0;
+        $request->session()->put('tfm_pos', $pos);
         return redirect()->route('sales');
     }
 
@@ -625,11 +690,100 @@ class SistemaController extends Controller
         return redirect()->route('sales');
     }
 
-    public function registerSale(Request $request, TodoFiestasStore $store): RedirectResponse
+    public function registerSale(Request $request, TodoFiestasStore $store, ReceiptOcrService $ocr): RedirectResponse
     {
         $user = $this->currentUser($request);
         if (!$user) {
             return redirect()->route('auth.login.form');
+        }
+
+        $pos = (array) $request->session()->get('tfm_pos', []);
+        $customerId = (int) $request->input('customer_id', $pos['customer_id'] ?? 0);
+        $method = trim((string) $request->input('method', $pos['method'] ?? 'Efectivo')) ?: 'Efectivo';
+        $transferOption = trim((string) $request->input('transfer_option', $pos['transfer_option'] ?? 'Nequi')) ?: 'Nequi';
+        $discount = (int) ($pos['discount'] ?? 0);
+        $receipts = is_array($pos['receipts'] ?? null) ? $pos['receipts'] : [];
+
+        // Eliminar un comprobante subido
+        if ($request->filled('remove_receipt')) {
+            $removeId = (string) $request->input('remove_receipt');
+            $receipts = array_values(array_filter($receipts, fn ($r) => ($r['id'] ?? '') !== $removeId));
+            $pos['receipts'] = $receipts;
+            $pos['customer_id'] = $customerId;
+            $pos['method'] = $method;
+            $pos['transfer_option'] = $transferOption;
+            $pos['received'] = array_sum(array_map(fn ($r) => (float) ($r['amount'] ?? 0), $receipts));
+            $request->session()->put('tfm_pos', $pos);
+
+            return redirect()->route('sales')->with('notice', 'Imagen de transferencia eliminada');
+        }
+
+        $rawReceived = trim((string) $request->input('received', ''));
+        $received = $rawReceived !== ''
+            ? $this->parseMoney($rawReceived)
+            : (float) ($pos['received'] ?? 0);
+
+        // Procesar imágenes de comprobantes de transferencia subidas y extraer su monto con OCR
+        $uploadedAny = false;
+        $lastDetectedAmount = 0.0;
+        if ($request->hasFile('receipt_images')) {
+            $files = $request->file('receipt_images');
+            if (!is_array($files)) {
+                $files = [$files];
+            }
+
+            $destDir = public_path('comprobantes');
+            if (!is_dir($destDir)) {
+                mkdir($destDir, 0775, true);
+            }
+
+            foreach ($files as $file) {
+                if (!$file || !$file->isValid()) {
+                    continue;
+                }
+                $ext = strtolower($file->getClientOriginalExtension() ?: 'png');
+                $safeExt = in_array($ext, ['png', 'jpg', 'jpeg', 'webp', 'bmp'], true) ? $ext : 'png';
+                $fileName = 'comp_' . date('Ymd_His') . '_' . bin2hex(random_bytes(3)) . '.' . $safeExt;
+                $file->move($destDir, $fileName);
+                $fullPath = $destDir . DIRECTORY_SEPARATOR . $fileName;
+
+                $ocrResult = $ocr->extractAmountFromImage($fullPath);
+                $detectedAmount = (float) ($ocrResult['amount'] ?? 0.0);
+                $lastDetectedAmount = $detectedAmount;
+                $uploadedAny = true;
+
+                $receipts[] = [
+                    'id' => uniqid('rec_'),
+                    'url' => 'comprobantes/' . $fileName,
+                    'name' => $file->getClientOriginalName(),
+                    'type' => $transferOption,
+                    'amount' => $detectedAmount,
+                ];
+            }
+
+            $receiptsSum = array_sum(array_map(fn ($r) => (float) ($r['amount'] ?? 0), $receipts));
+            if ($receiptsSum > 0) {
+                $received = $receiptsSum;
+            }
+        }
+
+        $pos['customer_id'] = $customerId;
+        $pos['method'] = $method;
+        $pos['transfer_option'] = $transferOption;
+        $pos['receipts'] = $receipts;
+        $pos['received'] = $received;
+        $request->session()->put('tfm_pos', $pos);
+
+        if ($request->boolean('upload_receipt')) {
+            if (!$uploadedAny) {
+                return redirect()->route('sales')->with('notice', 'Selecciona una imagen de la transferencia primero');
+            }
+            if ($lastDetectedAmount > 0) {
+                return redirect()->route('sales')
+                    ->with('notice', 'Monto leído de la imagen: ' . Icons::money($lastDetectedAmount) . ' (Total recibido: ' . Icons::money($received) . ')');
+            }
+            return redirect()->route('sales')
+                ->with('notice', 'Imagen subida. No se detectó el número del monto en la imagen; escríbelo en Dinero recibido.');
         }
 
         $cart = (array) $request->session()->get('tfm_cart', []);
@@ -637,29 +791,55 @@ class SistemaController extends Controller
             return redirect()->route('sales')->with('notice', 'Agrega productos antes de registrar la venta');
         }
 
-        $pos = (array) $request->session()->get('tfm_pos', []);
-        $customerId = (int) $request->input('customer_id', $pos['customer_id'] ?? 0);
-        $method = trim((string) $request->input('method', $pos['method'] ?? 'Efectivo')) ?: 'Efectivo';
-        $discount = (int) ($pos['discount'] ?? 0);
-
         $subtotal = 0.0;
         foreach ($cart as $cartItem) {
             $subtotal += (float) ($cartItem['price'] ?? 0) * max(1, (int) ($cartItem['qty'] ?? 1));
         }
         $total = max(0.0, $subtotal - $discount);
 
+        if ($request->boolean('calc_change')) {
+            if ($received > 0 && $received < $total) {
+                return redirect()->route('sales')
+                    ->with('sale_error', 'Dinero insuficiente: faltan ' . Icons::money($total - $received) . ' para cubrir el total de ' . Icons::money($total) . '.');
+            }
+            return redirect()->route('sales');
+        }
+
+        if ($total > 0) {
+            if ($rawReceived === '' && $received <= 0 && $method === 'Efectivo') {
+                return redirect()->route('sales')
+                    ->with('sale_error', 'Ingresa el dinero recibido del cliente (mínimo ' . Icons::money($total) . ').');
+            }
+
+            if (($rawReceived !== '' || $received > 0 || $method === 'Efectivo') && $received < $total) {
+                $missing = $total - $received;
+                return redirect()->route('sales')
+                    ->with('sale_error', 'Pago incompleto: recibiste ' . Icons::money($received) . ' y el total es ' . Icons::money($total) . '. Faltan ' . Icons::money($missing) . '.');
+            }
+        }
+
+        $effectiveReceived = ($received > 0) ? $received : $total;
+        $changeToReturn = max(0.0, $effectiveReceived - $total);
+        $methodToStore = $method === 'Transferencia'
+            ? ('Transferencia · ' . $transferOption)
+            : $method;
+
         $newSale = $store->registerSale(
             $cart,
             $customerId > 0 ? $customerId : null,
             (int) ($user['id'] ?? 0),
             $total,
-            $method
+            $methodToStore
         );
+        $newSale['received'] = $effectiveReceived;
+        $newSale['change'] = $changeToReturn;
 
         $request->session()->put('tfm_cart', []);
         $request->session()->put('tfm_pos', [
             'customer_id' => 0,
             'method' => $method,
+            'transfer_option' => $transferOption,
+            'receipts' => [],
             'discount' => 0,
             'received' => 0,
         ]);
@@ -682,7 +862,7 @@ class SistemaController extends Controller
             return $q === ''
                 || str_contains(mb_strtolower($c['name']), $q)
                 || str_contains(mb_strtolower($c['phone']), $q)
-                || str_contains(mb_strtolower($c['email']), $q);
+                || str_contains(mb_strtolower($c['document']), $q);
         }));
 
         $editCustomer = null;
@@ -711,7 +891,7 @@ class SistemaController extends Controller
             'id' => $id,
             'name' => trim((string) $request->input('name', '')),
             'phone' => trim((string) $request->input('phone', '')),
-            'email' => trim((string) $request->input('email', '')),
+            'document' => trim((string) $request->input('document', '')),
         ]);
 
         return redirect()->route('customers')
@@ -874,8 +1054,8 @@ class SistemaController extends Controller
         }
 
         $shared = $this->sharedViewData($request, $store, 'reports');
-        $sales = $store->getSales();
-        $expenses = $store->getExpenses();
+        $allSales = $store->getSales();
+        $allExpenses = $store->getExpenses();
 
         $activeTab = (string) $request->query('tipo', 'Ventas');
         $validTabs = ['Ventas', 'Productos más vendidos', 'Gastos', 'Balance'];
@@ -883,24 +1063,80 @@ class SistemaController extends Controller
             $activeTab = 'Ventas';
         }
 
+        $dateFrom = trim((string) $request->query('desde', ''));
+        $dateTo = trim((string) $request->query('hasta', ''));
+        if ($dateFrom !== '' && $dateTo !== '' && $dateFrom > $dateTo) {
+            [$dateFrom, $dateTo] = [$dateTo, $dateFrom];
+        }
+
+        $sales = array_values(array_filter($allSales, function (array $s) use ($dateFrom, $dateTo) {
+            $d = (string) ($s['iso_date'] ?? '');
+            $okFrom = $dateFrom === '' || ($d !== '' && $d >= $dateFrom);
+            $okTo = $dateTo === '' || ($d !== '' && $d <= $dateTo);
+            return $okFrom && $okTo;
+        }));
+
+        $expenses = array_values(array_filter($allExpenses, function (array $e) use ($dateFrom, $dateTo) {
+            $d = (string) ($e['iso_date'] ?? '');
+            $okFrom = $dateFrom === '' || ($d !== '' && $d >= $dateFrom);
+            $okTo = $dateTo === '' || ($d !== '' && $d <= $dateTo);
+            return $okFrom && $okTo;
+        }));
+
         $salesTotal = array_sum(array_map(fn ($s) => (float) ($s['total'] ?? 0), $sales));
         $salesCount = count($sales);
         $avgSale = $salesCount > 0 ? (int) round($salesTotal / $salesCount) : 0;
         $expensesTotal = array_sum(array_map(fn ($e) => (float) ($e['total'] ?? 0), $expenses));
         $netBalance = $salesTotal - $expensesTotal;
 
+        $maxSale = null;
+        $minSale = null;
+        $totalUnitsSold = 0;
+        $byMethod = [];
+        foreach ($sales as $s) {
+            $tot = (float) ($s['total'] ?? 0);
+            $totalUnitsSold += (int) ($s['items_count'] ?? 0);
+            if ($maxSale === null || $tot > (float) $maxSale['total']) {
+                $maxSale = $s;
+            }
+            if ($minSale === null || $tot < (float) $minSale['total']) {
+                $minSale = $s;
+            }
+            $m = (string) ($s['method'] ?? 'Efectivo');
+            if (!isset($byMethod[$m])) {
+                $byMethod[$m] = ['count' => 0, 'total' => 0.0];
+            }
+            $byMethod[$m]['count']++;
+            $byMethod[$m]['total'] += $tot;
+        }
+
         $xs = [0, 80, 160, 240, 320, 400, 480, 560, 640, 700];
         $points = $this->buildReportCurve($xs, $activeTab, $sales, $expenses);
+
+        $detailModal = trim((string) $request->query('detalle', ''));
+        if (!in_array($detailModal, ['ventas', 'promedio', 'balance'], true)) {
+            $detailModal = '';
+        }
 
         return view('modules.reports', array_merge($shared, [
             'tabs' => $validTabs,
             'activeTab' => $activeTab,
+            'dateFrom' => $dateFrom,
+            'dateTo' => $dateTo,
+            'filteredSales' => $sales,
+            'filteredExpenses' => $expenses,
             'salesTotal' => $salesTotal,
             'salesCount' => $salesCount,
             'avgSale' => $avgSale,
+            'expensesTotal' => $expensesTotal,
             'netBalance' => $netBalance,
+            'maxSale' => $maxSale,
+            'minSale' => $minSale,
+            'totalUnitsSold' => $totalUnitsSold,
+            'byMethod' => $byMethod,
+            'detailModal' => $detailModal,
             'points' => $points,
-            'topProducts' => $store->getTopProducts(5),
+            'topProducts' => $store->getTopProducts(5, $dateFrom, $dateTo),
             'fullMonth' => ucfirst(Icons::monthName((int) $shared['now']->month)),
             'shortMonth' => Icons::shortMonthName((int) $shared['now']->month),
         ]));
@@ -940,9 +1176,20 @@ class SistemaController extends Controller
         return $points;
     }
 
-    public function exportCsv(TodoFiestasStore $store): StreamedResponse
+    public function exportCsv(Request $request, TodoFiestasStore $store): StreamedResponse
     {
-        $sales = $store->getSales();
+        $dateFrom = trim((string) $request->query('desde', ''));
+        $dateTo = trim((string) $request->query('hasta', ''));
+        if ($dateFrom !== '' && $dateTo !== '' && $dateFrom > $dateTo) {
+            [$dateFrom, $dateTo] = [$dateTo, $dateFrom];
+        }
+
+        $sales = array_values(array_filter($store->getSales(), function (array $s) use ($dateFrom, $dateTo) {
+            $d = (string) ($s['iso_date'] ?? '');
+            $okFrom = $dateFrom === '' || ($d !== '' && $d >= $dateFrom);
+            $okTo = $dateTo === '' || ($d !== '' && $d <= $dateTo);
+            return $okFrom && $okTo;
+        }));
         $filename = 'reporte-ventas-' . Carbon::now('America/Bogota')->format('Y-m-d') . '.csv';
 
         return response()->streamDownload(function () use ($sales) {
@@ -1101,7 +1348,18 @@ class SistemaController extends Controller
 
     private function parseMoney(mixed $raw): float
     {
-        $clean = preg_replace('/[^\d.]/', '', str_replace(',', '.', (string) $raw));
+        $str = trim((string) $raw);
+        if ($str === '') {
+            return 0.0;
+        }
+        if (preg_match('/^[^\d]*([\d.]+),(\d{1,2})$/', $str, $m)) {
+            $intPart = preg_replace('/\D/', '', $m[1]);
+            return max(0.0, (float) ($intPart . '.' . $m[2]));
+        }
+        if (preg_match('/^\$?\s*\d{1,3}(\.\d{3})+$/', $str)) {
+            return max(0.0, (float) preg_replace('/\D/', '', $str));
+        }
+        $clean = preg_replace('/[^\d.]/', '', $str);
         return max(0.0, (float) $clean);
     }
 }

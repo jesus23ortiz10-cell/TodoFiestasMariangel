@@ -17,7 +17,7 @@
     <section class="login-card">
         <div class="login-brand">
             <div class="logo-wrap">
-                <img src="{{ asset('todo-fiestas-mariangel-logo.png') }}" alt="Todo Fiestas Mariangel">
+                <img src="{{ asset('Logo festivo Mariangel Todo Fiestas.png') }}" alt="Todo Fiestas Mariangel">
             </div>
             <p>Tu negocio, organizado y listo para celebrar.</p>
         </div>

@@ -8,7 +8,7 @@
     <form method="GET" action="{{ route('customers') }}" class="toolbar">
         <div class="search-box">
             {!! Icons::svg('search', 19) !!}
-            <input name="q" value="{{ $search }}" placeholder="Buscar por nombre, teléfono o correo...">
+            <input name="q" value="{{ $search }}" placeholder="Buscar por nombre, cédula o teléfono...">
         </div>
         <button type="submit" class="btn secondary">Buscar</button>
         @if ($search !== '')
@@ -32,8 +32,8 @@
             <thead>
                 <tr>
                     <th>NOMBRE</th>
+                    <th>CÉDULA</th>
                     <th>TELÉFONO</th>
-                    <th>CORREO ELECTRÓNICO</th>
                     <th>ACCIONES</th>
                 </tr>
             </thead>
@@ -41,8 +41,8 @@
                 @forelse ($customers as $c)
                     <tr>
                         <td><strong>{{ $c['name'] }}</strong></td>
+                        <td>{{ $c['document'] ?: '—' }}</td>
                         <td>{{ $c['phone'] ?: '—' }}</td>
-                        <td>{{ $c['email'] ?: '—' }}</td>
                         <td>
                             <div class="row-actions">
                                 <a href="{{ route('customers', ['editar' => $c['id']]) }}" aria-label="Editar {{ $c['name'] }}">
@@ -88,12 +88,13 @@
                         <input name="name" required value="{{ $editCustomer['name'] ?? '' }}" placeholder="Nombre y apellidos">
                     </label>
 
-                    <label class="field">Teléfono
-                        <input name="phone" value="{{ $editCustomer['phone'] ?? '' }}" placeholder="Ej. 315 000 0000">
+                    <label class="field">
+                        <span class="label-row">Cédula<em>*</em></span>
+                        <input name="document" required value="{{ $editCustomer['document'] ?? '' }}" placeholder="Número de cédula">
                     </label>
 
-                    <label class="field">Correo electrónico
-                        <input name="email" type="email" value="{{ $editCustomer['email'] ?? '' }}" placeholder="Ej. cliente@gmail.com">
+                    <label class="field">Teléfono
+                        <input name="phone" value="{{ $editCustomer['phone'] ?? '' }}" placeholder="Ej. 315 000 0000">
                     </label>
 
                     <div class="full">

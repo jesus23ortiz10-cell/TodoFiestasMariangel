@@ -26,7 +26,7 @@
 <div class="app-shell">
     <aside class="sidebar">
         <div class="logo-wrap compact">
-            <img src="{{ asset('todo-fiestas-mariangel-logo.png') }}" alt="Todo Fiestas Mariangel">
+            <img src="{{ asset('Logo festivo Mariangel Todo Fiestas.png') }}" alt="Todo Fiestas Mariangel">
         </div>
 
         <nav>
@@ -43,11 +43,6 @@
         </nav>
 
         <div class="sidebar-bottom">
-            <div class="support-card">
-                <span>¿Necesitas ayuda?</span>
-                <p>Consulta la guía rápida del sistema.</p>
-                <a class="support-link" href="{{ request()->fullUrlWithQuery(['modal' => 'guia']) }}">Ver guía</a>
-            </div>
             <form method="POST" action="{{ route('auth.logout') }}">
                 @csrf
                 <button type="submit" class="logout">

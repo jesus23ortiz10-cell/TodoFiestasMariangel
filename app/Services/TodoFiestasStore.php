@@ -145,28 +145,66 @@ class TodoFiestasStore
 
     public function getCategoryNames(): array
     {
-        $dbCats = DB::table('categorias')
+        return DB::table('categorias')
             ->orderBy('nombre', 'asc')
             ->pluck('nombre')
             ->map(fn ($c) => (string) $c)
             ->all();
+    }
 
-        $defaults = ['Globos', 'Decoración', 'Velas', 'Desechables', 'Sorpresas'];
-        $merged = $dbCats;
-        foreach ($defaults as $def) {
-            $exists = false;
-            foreach ($merged as $m) {
-                if (mb_strtolower($m) === mb_strtolower($def)) {
-                    $exists = true;
-                    break;
-                }
+    public function saveCategory(string $name, ?string $description = null): array
+    {
+        $cleanName = trim($name);
+        $cleanDesc = $description !== null && trim($description) !== '' ? mb_substr(trim($description), 0, 255) : null;
+
+        $existing = DB::table('categorias')
+            ->whereRaw('LOWER(nombre) = ?', [mb_strtolower($cleanName)])
+            ->first();
+
+        if ($existing) {
+            if ($cleanDesc !== null) {
+                DB::table('categorias')
+                    ->where('id_categoria', $existing->id_categoria)
+                    ->update(['descripcion' => $cleanDesc]);
             }
-            if (!$exists) {
-                $merged[] = $def;
-            }
+            return ['id' => (int) $existing->id_categoria, 'created' => false, 'name' => (string) $existing->nombre];
         }
 
-        return $merged;
+        $id = (int) DB::table('categorias')->insertGetId([
+            'nombre' => mb_substr($cleanName, 0, 100),
+            'descripcion' => $cleanDesc,
+        ]);
+
+        return ['id' => $id, 'created' => true, 'name' => $cleanName];
+    }
+
+    public function findProductByCode(string $code): ?array
+    {
+        $clean = trim($code);
+        if ($clean === '') {
+            return null;
+        }
+
+        $p = DB::table('productos as p')
+            ->leftJoin('categorias as c', 'p.id_categoria', '=', 'c.id_categoria')
+            ->select('p.*', 'c.nombre as categoria_nombre')
+            ->where('p.codigo_barras', $clean)
+            ->first();
+
+        if (!$p) {
+            return null;
+        }
+
+        return [
+            'id' => (int) $p->id_producto,
+            'code' => (string) ($p->codigo_barras ?? ''),
+            'name' => (string) $p->nombre,
+            'category' => (string) ($p->categoria_nombre ?? 'Sin categoría'),
+            'id_categoria' => $p->id_categoria ? (int) $p->id_categoria : null,
+            'price' => (float) $p->precio,
+            'stock' => (int) $p->stock,
+            'min_stock' => (int) $p->stock_minimo,
+        ];
     }
 
     public function ensureCategory(string $name): ?int
@@ -284,17 +322,18 @@ class TodoFiestasStore
             'id' => (int) $c->id_cliente,
             'name' => (string) $c->nombre,
             'phone' => (string) ($c->telefono ?? ''),
-            'email' => (string) ($c->correo ?? ''),
+            'document' => (string) ($c->cedula ?? $c->correo ?? ''),
         ])->all();
     }
 
     public function saveCustomer(array $payload): int
     {
         $id = (int) ($payload['id'] ?? 0);
+        $doc = trim((string) ($payload['document'] ?? ''));
         $row = [
             'nombre' => $payload['name'],
             'telefono' => $payload['phone'] !== '' ? $payload['phone'] : null,
-            'correo' => $payload['email'] !== '' ? $payload['email'] : null,
+            'cedula' => $doc !== '' ? $doc : null,
         ];
 
         if ($id > 0) {
@@ -457,10 +496,20 @@ class TodoFiestasStore
         ];
     }
 
-    public function getTopProducts(int $limit = 5): array
+    public function getTopProducts(int $limit = 5, string $dateFrom = '', string $dateTo = ''): array
     {
-        $rows = DB::table('detalle_venta as dv')
+        $query = DB::table('detalle_venta as dv')
             ->join('productos as p', 'dv.id_producto', '=', 'p.id_producto')
+            ->join('ventas as v', 'dv.id_venta', '=', 'v.id_venta');
+
+        if ($dateFrom !== '') {
+            $query->whereDate('v.fecha', '>=', $dateFrom);
+        }
+        if ($dateTo !== '') {
+            $query->whereDate('v.fecha', '<=', $dateTo);
+        }
+
+        $rows = $query
             ->select(
                 'p.id_producto',
                 'p.nombre',

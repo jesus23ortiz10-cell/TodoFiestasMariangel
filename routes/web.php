@@ -17,6 +17,7 @@ Route::get('/', [SistemaController::class, 'dashboard'])->name('dashboard');
 Route::get('/inventario', [SistemaController::class, 'inventory'])->name('inventory');
 Route::post('/inventario/guardar', [SistemaController::class, 'saveProduct'])->name('inventory.save');
 Route::post('/inventario/eliminar', [SistemaController::class, 'deleteProduct'])->name('inventory.delete');
+Route::post('/inventario/categoria/guardar', [SistemaController::class, 'saveCategory'])->name('inventory.category.save');
 
 // Módulo 3: Ventas (POS + Historial)
 Route::get('/ventas', [SistemaController::class, 'sales'])->name('sales');

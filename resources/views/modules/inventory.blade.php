@@ -6,18 +6,24 @@
 @endphp
 
 @section('content')
-    <form method="GET" action="{{ route('inventory') }}" class="toolbar">
+    <form method="GET" action="{{ route('inventory') }}" class="toolbar inventory-toolbar">
         <div class="search-box">
             {!! Icons::svg('search', 19) !!}
             <input name="q" value="{{ $search }}" placeholder="Buscar por nombre o código de barras...">
         </div>
 
-        <select name="categoria">
-            <option value="Todas las categorías" {{ $category === 'Todas las categorías' ? 'selected' : '' }}>Todas las categorías</option>
-            @foreach ($categories as $cat)
-                <option value="{{ $cat }}" {{ $category === $cat ? 'selected' : '' }}>{{ $cat }}</option>
-            @endforeach
-        </select>
+        <div class="category-filter-group">
+            <select name="categoria">
+                <option value="Todas las categorías" {{ $category === 'Todas las categorías' ? 'selected' : '' }}>Todas las categorías</option>
+                @foreach ($categories as $cat)
+                    <option value="{{ $cat }}" {{ $category === $cat ? 'selected' : '' }}>{{ $cat }}</option>
+                @endforeach
+            </select>
+
+            <a href="{{ route('inventory', ['modal' => 'categoria']) }}" class="btn secondary add-category-btn" title="Añadir nueva categoría">
+                {!! Icons::svg('plus', 13) !!} Categoría
+            </a>
+        </div>
 
         <select name="stock">
             <option value="Todo el stock" {{ $stockFilter === 'Todo el stock' ? 'selected' : '' }}>Todo el stock</option>
@@ -59,7 +65,8 @@
             <tbody>
                 @forelse ($products as $p)
                     @php
-                        $isLow = (int) $p['stock'] < (int) ($p['min_stock'] ?? $minDefault);
+                        $threshold = (int) ($p['min_stock'] ?? 0) > 0 ? (int) $p['min_stock'] : $minDefault;
+                        $isLow = (int) $p['stock'] < $threshold;
                     @endphp
                     <tr>
                         <td class="barcode">{!! Icons::svg('scan', 17) !!}{{ $p['code'] }}</td>
@@ -108,10 +115,44 @@
         </div>
     </section>
 
+    @if ($openCategoryModal)
+        <div class="modal-backdrop">
+            <div class="modal" style="width:520px">
+                <div class="modal-head">
+                    <div>
+                        <span class="eyebrow">CATEGORÍAS DE INVENTARIO</span>
+                        <h2>Añadir nueva categoría</h2>
+                    </div>
+                    <a href="{{ route('inventory') }}" class="modal-close-link">×</a>
+                </div>
+
+                <form method="POST" action="{{ route('inventory.category.save') }}" class="form-grid">
+                    @csrf
+                    <label class="field full">
+                        <span class="label-row">Nombre de la categoría<em>*</em></span>
+                        <input name="name" required autofocus placeholder="Ej. Piñatas, Dulcería, Hora loca...">
+                    </label>
+
+                    <label class="field full">Descripción (opcional)
+                        <textarea name="description" placeholder="Escribe una breve descripción de esta categoría..."></textarea>
+                    </label>
+
+                    <div class="full">
+                        <div class="form-actions">
+                            <a href="{{ route('inventory') }}" class="btn secondary">Cancelar</a>
+                            <button type="submit" class="btn primary">{!! Icons::svg('check', 18) !!} Guardar categoría</button>
+                        </div>
+                    </div>
+                </form>
+            </div>
+        </div>
+    @endif
+
     @if ($openProductModal)
         @php
             $isEdit = $editProduct !== null;
-            $codeVal = $generatedCode !== '' ? $generatedCode : ($editProduct['code'] ?? '');
+            $codeVal = $scannedCode !== '' ? $scannedCode : ($editProduct['code'] ?? '');
+            $focusBarcode = ($scanMode || $codeVal === '');
         @endphp
         <div class="modal-backdrop">
             <div class="modal">
@@ -125,30 +166,50 @@
 
                 <form method="POST" action="{{ route('inventory.save') }}" class="form-grid">
                     @csrf
+                    @if ($focusBarcode)
+                        <button type="submit" name="scan_lookup" value="1" formnovalidate aria-hidden="true" tabindex="-1" style="position:absolute;width:0;height:0;padding:0;border:0;overflow:hidden"></button>
+                    @endif
                     <input type="hidden" name="id" value="{{ $editProduct['id'] ?? '' }}">
 
-                    <div class="scanner-field full">
+                    <div class="scanner-field full {{ $scanMode ? 'scanning' : '' }}">
                         <label class="field">
                             <span class="label-row">Código de barras<em>*</em></span>
-                            <input name="code" required value="{{ $codeVal }}" placeholder="Escanea o escribe el código">
+                            <input
+                                name="code"
+                                required
+                                value="{{ $codeVal }}"
+                                placeholder="{{ $scanMode ? 'Esperando lectura del lector de código de barras...' : 'Pasa el producto por el lector o escribe el código' }}"
+                                autocomplete="off"
+                                {{ $focusBarcode ? 'autofocus' : '' }}
+                            >
                         </label>
-                        <a class="btn" style="align-self:end;height:44px;background:#eadff3;color:var(--purple)" href="{{ route('inventory', array_filter(['modal' => 'producto', 'editar' => $editProduct['id'] ?? null, 'escanear' => 1])) }}">
-                            {!! Icons::svg('scan') !!} Escanear
-                        </a>
-                        <small>Todos los productos deben registrarse con código de barras.</small>
+                        <button type="submit" name="scan_lookup" value="1" formnovalidate>
+                            {!! Icons::svg('scan') !!} Leer código
+                        </button>
+                        <small>
+                            @if ($scanMode)
+                                Modo lectura activo: escanea el código de barras con tu lector para capturarlo automáticamente.
+                            @elseif ($scannedCode !== '')
+                                Código capturado correctamente ({{ $scannedCode }}). Completa los datos del producto abajo.
+                            @else
+                                Usa tu lector de código de barras o haz clic en "Leer código" para activar la lectura.
+                            @endif
+                        </small>
                     </div>
 
                     <label class="field">
                         <span class="label-row">Nombre del producto<em>*</em></span>
-                        <input name="name" required value="{{ $editProduct['name'] ?? '' }}" placeholder="Ej. Globo metalizado estrella">
+                        <input name="name" required value="{{ $editProduct['name'] ?? '' }}" placeholder="Ej. Globo metalizado estrella" {{ !$focusBarcode ? 'autofocus' : '' }}>
                     </label>
 
                     <label class="field">
                         <span class="label-row">Categoría<em>*</em></span>
                         <select name="category" required>
-                            @foreach ($categories as $cat)
-                                <option value="{{ $cat }}" {{ ($editProduct['category'] ?? 'Globos') === $cat ? 'selected' : '' }}>{{ $cat }}</option>
-                            @endforeach
+                            @forelse ($categories as $cat)
+                                <option value="{{ $cat }}" {{ ($editProduct['category'] ?? ($category !== 'Todas las categorías' ? $category : '')) === $cat ? 'selected' : '' }}>{{ $cat }}</option>
+                            @empty
+                                <option value="General">General</option>
+                            @endforelse
                         </select>
                     </label>
 
