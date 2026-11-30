@@ -21,15 +21,23 @@
         </a>
     </section>
 
-    <form method="GET" action="{{ route('expenses') }}" class="toolbar">
-        <div class="search-box">
+    <form method="GET" action="{{ route('expenses') }}" class="toolbar" style="flex-wrap:wrap;gap:10px">
+        <div class="search-box" style="min-width:220px">
             {!! Icons::svg('search', 19) !!}
             <input name="q" value="{{ $search }}" placeholder="Buscar gasto...">
         </div>
 
-        <div class="date-range">
-            {!! Icons::svg('calendar', 18) !!} {{ $datePill }}
-        </div>
+        <label class="date-range" style="gap:8px;padding:0 12px;height:42px;cursor:pointer">
+            {!! Icons::svg('calendar', 17) !!}
+            <span style="font-weight:700;color:#6d6574">Desde:</span>
+            <input type="date" name="desde" value="{{ $dateFrom ?? '' }}" style="border:0;outline:0;font-size:12px;color:#312a39;background:transparent;cursor:pointer">
+        </label>
+
+        <label class="date-range" style="gap:8px;padding:0 12px;height:42px;cursor:pointer">
+            {!! Icons::svg('calendar', 17) !!}
+            <span style="font-weight:700;color:#6d6574">Hasta:</span>
+            <input type="date" name="hasta" value="{{ $dateTo ?? '' }}" style="border:0;outline:0;font-size:12px;color:#312a39;background:transparent;cursor:pointer">
+        </label>
 
         <select name="concepto">
             <option value="Todos los conceptos" {{ $concept === 'Todos los conceptos' ? 'selected' : '' }}>Todos los conceptos</option>
@@ -39,13 +47,26 @@
         </select>
 
         <button type="submit" class="btn secondary">Filtrar</button>
+        @if ($search !== '' || $concept !== 'Todos los conceptos' || !empty($dateFrom) || !empty($dateTo))
+            <a href="{{ route('expenses') }}" class="text-btn">Limpiar</a>
+        @endif
     </form>
 
     <section class="panel data-panel">
         <div class="table-summary">
             <div>
                 <strong>{{ count($expenses) }} registros</strong>
-                <span>Información actualizada</span>
+                <span>
+                    @if (!empty($dateFrom) || !empty($dateTo))
+                        Filtrado por fechas ({{ $dateFrom ?: 'Inicio' }} al {{ $dateTo ?: 'Hoy' }})
+                    @else
+                        Información actualizada
+                    @endif
+                </span>
+            </div>
+            <div style="text-align:right">
+                <span style="font-size:11px;color:#7a7284;display:block">Total del rango</span>
+                <strong style="font-size:18px;color:var(--pink)">{{ Icons::money($rangeTotal ?? 0) }}</strong>
             </div>
         </div>
 

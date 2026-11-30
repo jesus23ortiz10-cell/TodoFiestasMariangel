@@ -36,6 +36,193 @@ class ReceiptOcrService
         ];
     }
 
+    public function extractSupplierInvoiceData(string $absoluteImagePath): array
+    {
+        $text = $this->extractText($absoluteImagePath);
+        return $this->parseSupplierInvoiceFromText($text);
+    }
+
+    public function parseSupplierInvoiceFromText(string $text): array
+    {
+        $result = [
+            'supplier' => '',
+            'phone' => '',
+            'document' => '',
+            'type' => 'Crédito',
+            'credit_amount' => 0.0,
+            'cash_amount' => 0.0,
+            'amount' => 0.0,
+            'invoice' => '',
+            'date' => '',
+            'due_date' => '',
+            'text' => $text,
+        ];
+
+        if (trim($text) === '') {
+            return $result;
+        }
+
+        $normalized = str_replace(["\r\n", "\r"], "\n", $text);
+        $lines = array_values(array_filter(array_map('trim', explode("\n", $normalized)), fn ($l) => $l !== ''));
+
+        // 1. Documento / NIT / Cédula
+        foreach ($lines as $line) {
+            if (preg_match('/(?:nit|documento|doc|cc|c\.?c\.?|c[eé]dula|rut)[\s.:#-]*([0-9]{1,3}(?:[.\s][0-9]{3}){1,3}(?:\s*-\s*[0-9])?|[0-9]{6,12}(?:\s*-\s*[0-9])?)/iu', $line, $m)) {
+                $result['document'] = preg_replace('/\s+/', '', trim($m[1]));
+                break;
+            }
+        }
+        if ($result['document'] === '') {
+            foreach ($lines as $line) {
+                if (preg_match('/\b([0-9]{8,10}-[0-9])\b/', $line, $m)) {
+                    $result['document'] = $m[1];
+                    break;
+                }
+            }
+        }
+
+        // 2. Teléfono / Celular
+        foreach ($lines as $line) {
+            if (preg_match('/(?:tel[eé]fono|tel|cel|celular|whatsapp|m[oó]vil|contacto)[\s.:#-]*(\+?57[\s-]*)?(3[0-9]{2}[\s.-]?[0-9]{3}[\s.-]?[0-9]{4}|[0-9]{7,10})/iu', $line, $m)) {
+                $result['phone'] = trim($m[2]);
+                break;
+            }
+        }
+        if ($result['phone'] === '') {
+            foreach ($lines as $line) {
+                if (preg_match('/\b(3[0-9]{2}[\s.-]?[0-9]{3}[\s.-]?[0-9]{4})\b/', $line, $m)) {
+                    $result['phone'] = trim($m[1]);
+                    break;
+                }
+            }
+        }
+
+        // 3. Número de factura
+        foreach ($lines as $line) {
+            if (preg_match('/(?:factura(?:\s+de\s+venta)?|fv|fac|nro|n\.?[o°]|recibo|comprobante)[\s.:#-]*([A-Z]{1,4}\s*-\s*[0-9]{1,8}|[A-Z]{1,4}[0-9]{2,8}|[0-9]{3,10})/iu', $line, $m)) {
+                $candidate = preg_replace('/\s+/', '', strtoupper(trim($m[1])));
+                if ($candidate !== '' && $candidate !== preg_replace('/\D/', '', $result['document'])) {
+                    $result['invoice'] = $candidate;
+                    break;
+                }
+            }
+        }
+        if ($result['invoice'] === '') {
+            foreach ($lines as $line) {
+                if (preg_match('/\b(FV-?[0-9]{2,8}|FE-?[0-9]{2,8}|FP-?[0-9]{2,8}|FAC-?[0-9]{2,8})\b/i', $line, $m)) {
+                    $result['invoice'] = strtoupper($m[1]);
+                    break;
+                }
+            }
+        }
+
+        // 4. Fechas (emisión y vencimiento del crédito)
+        $allDates = [];
+        foreach ($lines as $line) {
+            $isoDate = $this->extractIsoDateFromLine($line);
+            if ($isoDate !== '') {
+                if (preg_match('/(venc|vence|plazo|l[ií]mite|pago\s+hasta)/iu', $line)) {
+                    $result['due_date'] = $isoDate;
+                } elseif (preg_match('/(fecha|emisi[oó]n|expedici[oó]n)/iu', $line) && $result['date'] === '') {
+                    $result['date'] = $isoDate;
+                }
+                $allDates[] = $isoDate;
+            }
+        }
+        if ($result['date'] === '' && !empty($allDates)) {
+            $result['date'] = $allDates[0];
+        }
+        if ($result['due_date'] === '' && count($allDates) >= 2) {
+            $result['due_date'] = $allDates[1];
+        }
+
+        // 5. Modalidad (Crédito / Contado) y valores
+        $totalAmount = $this->parseAmountFromText($text);
+        $creditVal = 0.0;
+        $cashVal = 0.0;
+        $foundCreditWord = false;
+        $foundCashWord = false;
+
+        foreach ($lines as $i => $line) {
+            if (preg_match('/cr[eé]dito|saldo|pendiente|por\s+pagar|debe/iu', $line)) {
+                $foundCreditWord = true;
+                $v = $this->extractBestNumberFromString($line, true);
+                if ($v <= 0 && isset($lines[$i + 1])) {
+                    $v = $this->extractBestNumberFromString($lines[$i + 1], true);
+                }
+                if ($v > 0) {
+                    $creditVal = max($creditVal, $v);
+                }
+            }
+            if (preg_match('/contado|efectivo|abono|pagado|recibido/iu', $line)) {
+                $foundCashWord = true;
+                $v = $this->extractBestNumberFromString($line, true);
+                if ($v <= 0 && isset($lines[$i + 1])) {
+                    $v = $this->extractBestNumberFromString($lines[$i + 1], true);
+                }
+                if ($v > 0) {
+                    $cashVal = max($cashVal, $v);
+                }
+            }
+        }
+
+        if ($creditVal <= 0 && $cashVal <= 0 && $totalAmount > 0) {
+            if ($foundCashWord && !$foundCreditWord) {
+                $cashVal = $totalAmount;
+                $result['type'] = 'Contado';
+            } else {
+                $creditVal = $totalAmount;
+                $result['type'] = 'Crédito';
+            }
+        } elseif ($creditVal > 0) {
+            $result['type'] = 'Crédito';
+        } elseif ($cashVal > 0) {
+            $result['type'] = 'Contado';
+        }
+
+        $result['credit_amount'] = $creditVal;
+        $result['cash_amount'] = $cashVal;
+        $result['amount'] = max($totalAmount, $creditVal + $cashVal);
+
+        // 6. Nombre del proveedor
+        foreach ($lines as $line) {
+            if (preg_match('/(?:proveedor|empresa|raz[oó]n\s+social|distribuidora|comercializadora|nombre)[\s.:#-]+(.+)/iu', $line, $m)) {
+                $cand = trim($m[1]);
+                if (mb_strlen($cand) >= 3) {
+                    $result['supplier'] = $cand;
+                    break;
+                }
+            }
+        }
+        if ($result['supplier'] === '') {
+            $skipWords = '/^(factura|nit|rut|fecha|vencimiento|telefono|tel|celular|direccion|total|valor|subtotal|iva|credito|contado|cliente|todo\s+fiestas|mariangel|[0-9\s.$,-]+)$/iu';
+            foreach ($lines as $line) {
+                $clean = trim($line);
+                if (mb_strlen($clean) >= 4 && mb_strlen($clean) <= 55 && !preg_match($skipWords, $clean) && !preg_match('/todo\s*fiestas\s*mariangel/iu', $clean)) {
+                    if (preg_match('/[A-Za-zÁÉÍÓÚÑáéíóúñ]{3,}/u', $clean)) {
+                        $result['supplier'] = $clean;
+                        break;
+                    }
+                }
+            }
+        }
+
+        return $result;
+    }
+
+    private function extractIsoDateFromLine(string $line): string
+    {
+        if (preg_match('/\b(20[2-3][0-9])[\/\-](0[1-9]|1[0-2])[\/\-](0[1-9]|[12][0-9]|3[01])\b/', $line, $m)) {
+            return "{$m[1]}-{$m[2]}-{$m[3]}";
+        }
+        if (preg_match('/\b(0?[1-9]|[12][0-9]|3[01])[\/\-](0?[1-9]|1[0-2])[\/\-](20[2-3][0-9])\b/', $line, $m)) {
+            $d = str_pad($m[1], 2, '0', STR_PAD_LEFT);
+            $mo = str_pad($m[2], 2, '0', STR_PAD_LEFT);
+            return "{$m[3]}-{$mo}-{$d}";
+        }
+        return '';
+    }
+
     public function parseAmountFromText(string $text): float
     {
         if (trim($text) === '') {

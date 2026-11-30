@@ -292,5 +292,104 @@
         {{ session('notice') }}
     </div>
 @endif
+
+{{-- Visor de imágenes (Lightbox) con cierre por Esc o clic afuera --}}
+<div id="global-image-lightbox" class="modal-backdrop" style="display:none;z-index:9999;background:rgba(20,14,28,.82);padding:24px" aria-hidden="true">
+    <div style="position:relative;max-width:92vw;max-height:90vh;display:flex;flex-direction:column;align-items:center">
+        <button type="button" id="global-lightbox-close" aria-label="Cerrar imagen (Esc)" style="position:absolute;top:-14px;right:-14px;width:36px;height:36px;border-radius:50%;border:0;background:#fff;color:#2e2538;font-size:22px;font-weight:800;cursor:pointer;box-shadow:0 6px 18px rgba(0,0,0,.28);display:grid;place-items:center;line-height:1">×</button>
+        <img id="global-lightbox-img" src="" alt="Vista previa de imagen" style="max-width:88vw;max-height:82vh;object-fit:contain;border-radius:14px;background:#fff;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,.45)">
+        <span style="margin-top:10px;color:#fff;font-size:12px;font-weight:700;background:rgba(0,0,0,.45);padding:5px 12px;border-radius:999px">Presiona Esc para salir de la imagen</span>
+    </div>
+</div>
+
+<script>
+(function () {
+    var lightbox = document.getElementById('global-image-lightbox');
+    var lightboxImg = document.getElementById('global-lightbox-img');
+    var lightboxClose = document.getElementById('global-lightbox-close');
+
+    function closeLightbox() {
+        if (lightbox && lightbox.style.display !== 'none') {
+            lightbox.style.display = 'none';
+            if (lightboxImg) lightboxImg.src = '';
+            return true;
+        }
+        return false;
+    }
+
+    window.openImageLightbox = function (url) {
+        if (!lightbox || !lightboxImg || !url) return;
+        lightboxImg.src = url;
+        lightbox.style.display = 'grid';
+    };
+
+    if (lightboxClose) {
+        lightboxClose.addEventListener('click', closeLightbox);
+    }
+
+    if (lightbox) {
+        lightbox.addEventListener('click', function (e) {
+            if (e.target === lightbox) {
+                closeLightbox();
+            }
+        });
+    }
+
+    // Interceptar clics en enlaces de imágenes o comprobantes para abrirlos dentro del visor con soporte Esc
+    document.addEventListener('click', function (e) {
+        var link = e.target.closest('a[data-lightbox], a[href$=".png"], a[href$=".jpg"], a[href$=".jpeg"], a[href$=".webp"], a[href$=".bmp"]');
+        if (link && link.getAttribute('href')) {
+            e.preventDefault();
+            window.openImageLightbox(link.getAttribute('href'));
+            return;
+        }
+
+        // Cerrar cualquier modal al hacer clic en el fondo oscuro (backdrop)
+        if (e.target.classList && e.target.classList.contains('modal-backdrop') && e.target.id !== 'global-image-lightbox') {
+            var closeLink = e.target.querySelector('.modal-close-link');
+            if (closeLink && closeLink.href) {
+                window.location.href = closeLink.href;
+            }
+        }
+    });
+
+    // Cierre universal con la tecla Escape (Esc) en todos los módulos
+    document.addEventListener('keydown', function (e) {
+        if (e.key !== 'Escape' && e.key !== 'Esc' && e.keyCode !== 27) {
+            return;
+        }
+
+        // 1. Si está viendo una imagen en pantalla completa, cerrarla primero
+        if (closeLightbox()) {
+            e.preventDefault();
+            return;
+        }
+
+        // 2. Si hay un modal abierto en cualquier módulo (Agregar producto, Categoría, Cliente, Proveedor, Gasto, Reporte, Abono, Usuario, Configuración, etc.)
+        var closeLinks = document.querySelectorAll('.modal-backdrop .modal-close-link');
+        for (var i = closeLinks.length - 1; i >= 0; i--) {
+            var link = closeLinks[i];
+            if (link && link.href && link.offsetParent !== null) {
+                e.preventDefault();
+                window.location.href = link.href;
+                return;
+            }
+        }
+
+        // 3. Si el menú desplegable del perfil está abierto, cerrarlo
+        var openDetails = document.querySelector('details.profile-details[open]');
+        if (openDetails) {
+            e.preventDefault();
+            openDetails.removeAttribute('open');
+            return;
+        }
+
+        // 4. Si el cursor está dentro de un campo de texto o buscador, quitar el foco
+        if (document.activeElement && typeof document.activeElement.blur === 'function' && document.activeElement !== document.body) {
+            document.activeElement.blur();
+        }
+    });
+})();
+</script>
 </body>
 </html>

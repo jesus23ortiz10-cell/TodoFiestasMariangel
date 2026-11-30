@@ -539,8 +539,28 @@ class SistemaController extends Controller
         $discount = (int) ($posOptions['discount'] ?? 0);
         $finalTotal = max(0.0, $subtotal - $discount);
         $received = (float) ($posOptions['received'] ?? 0);
-        $changeAmount = ($received > $finalTotal && $finalTotal > 0) ? ($received - $finalTotal) : 0.0;
-        $missingAmount = ($received > 0 && $received < $finalTotal) ? ($finalTotal - $received) : 0.0;
+
+        $activeMethod = ($posOptions['method'] ?? 'Efectivo') === 'Efectivo' ? 'Efectivo' : 'Transferencia';
+        $selectedTransfer = (string) ($posOptions['transfer_option'] ?? 'Nequi');
+        $isCrediContado = $activeMethod === 'Transferencia' && $selectedTransfer === 'Credi-contado';
+
+        $creditDebt = 0.0;
+        if ($isCrediContado) {
+            $storedDebt = (float) ($posOptions['credit_debt'] ?? 0);
+            if ($received > 0) {
+                $creditDebt = max(0.0, $finalTotal - $received);
+            } elseif ($storedDebt > 0 && $finalTotal > 0) {
+                $creditDebt = min($finalTotal, $storedDebt);
+                $received = max(0.0, $finalTotal - $creditDebt);
+            } else {
+                $creditDebt = $finalTotal;
+            }
+            $changeAmount = ($received > $finalTotal && $finalTotal > 0) ? ($received - $finalTotal) : 0.0;
+            $missingAmount = 0.0;
+        } else {
+            $changeAmount = ($received > $finalTotal && $finalTotal > 0) ? ($received - $finalTotal) : 0.0;
+            $missingAmount = ($received > 0 && $received < $finalTotal) ? ($finalTotal - $received) : 0.0;
+        }
 
         $allSales = $store->getSales();
         $historySearch = trim((string) $request->query('q', ''));
@@ -560,6 +580,17 @@ class SistemaController extends Controller
         }));
         $rangeTotal = array_sum(array_map(fn ($s) => (float) ($s['total'] ?? 0), $filteredSales));
 
+        $editAbonoSale = null;
+        if ($request->filled('abonar')) {
+            $abonarId = (int) $request->query('abonar');
+            foreach ($allSales as $saleItem) {
+                if ((int) ($saleItem['raw_id'] ?? 0) === $abonarId) {
+                    $editAbonoSale = $saleItem;
+                    break;
+                }
+            }
+        }
+
         return view('modules.sales', array_merge($shared, [
             'tab' => $tab,
             'products' => $shared['allProducts'],
@@ -570,6 +601,8 @@ class SistemaController extends Controller
             'discount' => $discount,
             'finalTotal' => $finalTotal,
             'received' => $received,
+            'creditDebt' => $creditDebt,
+            'isCrediContado' => $isCrediContado,
             'changeAmount' => $changeAmount,
             'missingAmount' => $missingAmount,
             'historySearch' => $historySearch,
@@ -577,6 +610,7 @@ class SistemaController extends Controller
             'dateTo' => $dateTo,
             'filteredSales' => $filteredSales,
             'rangeTotal' => $rangeTotal,
+            'editAbonoSale' => $editAbonoSale,
         ]));
     }
 
@@ -678,6 +712,10 @@ class SistemaController extends Controller
         }
         if ($request->filled('method')) {
             $pos['method'] = (string) $request->input('method');
+        }
+        if ($request->filled('transfer_option')) {
+            $pos['method'] = 'Transferencia';
+            $pos['transfer_option'] = (string) $request->input('transfer_option');
         }
         if ($request->has('customer_id')) {
             $pos['customer_id'] = (int) $request->input('customer_id', 0);
@@ -797,8 +835,29 @@ class SistemaController extends Controller
         }
         $total = max(0.0, $subtotal - $discount);
 
+        $isCrediContado = $method === 'Transferencia' && $transferOption === 'Credi-contado';
+        $isPureCredit = $method === 'Transferencia' && $transferOption === 'Crédito';
+
+        $rawCreditDebt = trim((string) $request->input('credit_debt', ''));
+        $creditDebt = 0.0;
+
+        if ($isCrediContado) {
+            if ($rawReceived !== '') {
+                $received = $this->parseMoney($rawReceived);
+                $creditDebt = max(0.0, $total - $received);
+            } elseif ($rawCreditDebt !== '') {
+                $creditDebt = min($total, $this->parseMoney($rawCreditDebt));
+                $received = max(0.0, $total - $creditDebt);
+            } else {
+                $creditDebt = max(0.0, $total - $received);
+            }
+            $pos['received'] = $received;
+            $pos['credit_debt'] = $creditDebt;
+            $request->session()->put('tfm_pos', $pos);
+        }
+
         if ($request->boolean('calc_change')) {
-            if ($received > 0 && $received < $total) {
+            if (!$isCrediContado && !$isPureCredit && $received > 0 && $received < $total) {
                 return redirect()->route('sales')
                     ->with('sale_error', 'Dinero insuficiente: faltan ' . Icons::money($total - $received) . ' para cubrir el total de ' . Icons::money($total) . '.');
             }
@@ -806,23 +865,41 @@ class SistemaController extends Controller
         }
 
         if ($total > 0) {
-            if ($rawReceived === '' && $received <= 0 && $method === 'Efectivo') {
-                return redirect()->route('sales')
-                    ->with('sale_error', 'Ingresa el dinero recibido del cliente (mínimo ' . Icons::money($total) . ').');
-            }
+            if ($isCrediContado) {
+                if ($rawReceived === '' && $rawCreditDebt === '' && $received <= 0) {
+                    return redirect()->route('sales')
+                        ->with('sale_error', 'Ingresa cuánto paga al contado en el Credi-contado.');
+                }
+            } elseif (!$isPureCredit) {
+                if ($rawReceived === '' && $received <= 0 && $method === 'Efectivo') {
+                    return redirect()->route('sales')
+                        ->with('sale_error', 'Ingresa el dinero recibido del cliente (mínimo ' . Icons::money($total) . ').');
+                }
 
-            if (($rawReceived !== '' || $received > 0 || $method === 'Efectivo') && $received < $total) {
-                $missing = $total - $received;
-                return redirect()->route('sales')
-                    ->with('sale_error', 'Pago incompleto: recibiste ' . Icons::money($received) . ' y el total es ' . Icons::money($total) . '. Faltan ' . Icons::money($missing) . '.');
+                if (($rawReceived !== '' || $received > 0 || $method === 'Efectivo') && $received < $total) {
+                    $missing = $total - $received;
+                    return redirect()->route('sales')
+                        ->with('sale_error', 'Pago incompleto: recibiste ' . Icons::money($received) . ' y el total es ' . Icons::money($total) . '. Faltan ' . Icons::money($missing) . '.');
+                }
             }
         }
 
-        $effectiveReceived = ($received > 0) ? $received : $total;
+        $effectiveReceived = $isCrediContado
+            ? $received
+            : ($isPureCredit ? 0.0 : (($received > 0) ? $received : $total));
         $changeToReturn = max(0.0, $effectiveReceived - $total);
-        $methodToStore = $method === 'Transferencia'
-            ? ('Transferencia · ' . $transferOption)
-            : $method;
+
+        if ($isCrediContado) {
+            $cashPart = min($total, $effectiveReceived);
+            $debtPart = max(0.0, $total - $cashPart);
+            $methodToStore = 'Credi-contado (Contado: ' . Icons::money($cashPart) . ' · Debe: ' . Icons::money($debtPart) . ')';
+        } elseif ($isPureCredit) {
+            $methodToStore = 'Crédito (Debe: ' . Icons::money($total) . ')';
+        } elseif ($method === 'Transferencia') {
+            $methodToStore = 'Transferencia · ' . $transferOption;
+        } else {
+            $methodToStore = $method;
+        }
 
         $newSale = $store->registerSale(
             $cart,
@@ -833,6 +910,9 @@ class SistemaController extends Controller
         );
         $newSale['received'] = $effectiveReceived;
         $newSale['change'] = $changeToReturn;
+        $newSale['is_credi_contado'] = $isCrediContado;
+        $newSale['cash_paid'] = $isCrediContado ? min($total, $effectiveReceived) : $effectiveReceived;
+        $newSale['credit_debt'] = $isCrediContado ? max(0.0, $total - min($total, $effectiveReceived)) : ($isPureCredit ? $total : 0.0);
 
         $request->session()->put('tfm_cart', []);
         $request->session()->put('tfm_pos', [
@@ -842,9 +922,117 @@ class SistemaController extends Controller
             'receipts' => [],
             'discount' => 0,
             'received' => 0,
+            'credit_debt' => 0,
         ]);
 
         return redirect()->route('sales')->with('done_sale', $newSale);
+    }
+
+    public function saveSaleAbono(Request $request, TodoFiestasStore $store, ReceiptOcrService $ocr): RedirectResponse
+    {
+        if (!$this->currentUser($request)) {
+            return redirect()->route('auth.login.form');
+        }
+
+        $saleId = (int) $request->input('sale_id', 0);
+        $mode = (string) $request->input('mode', 'add');
+        if (!in_array($mode, ['add', 'subtract', 'set_total', 'pay_all'], true)) {
+            $mode = 'add';
+        }
+
+        $rawAmount = (string) $request->input('amount', '0');
+        $amount = $this->parseMoney($rawAmount);
+        $imageUrl = trim((string) $request->input('current_image_url', ''));
+        $uploadedNew = false;
+        $detectedAmount = 0.0;
+
+        if ($request->hasFile('abono_image')) {
+            $file = $request->file('abono_image');
+            if ($file && $file->isValid()) {
+                $destDir = public_path('comprobantes');
+                if (!is_dir($destDir)) {
+                    mkdir($destDir, 0775, true);
+                }
+                $ext = strtolower($file->getClientOriginalExtension() ?: 'png');
+                $safeExt = in_array($ext, ['png', 'jpg', 'jpeg', 'webp', 'bmp'], true) ? $ext : 'png';
+                $fileName = 'abono_v_' . date('Ymd_His') . '_' . bin2hex(random_bytes(3)) . '.' . $safeExt;
+                $file->move($destDir, $fileName);
+                $fullPath = $destDir . DIRECTORY_SEPARATOR . $fileName;
+
+                $imageUrl = 'comprobantes/' . $fileName;
+                $uploadedNew = true;
+                $ocrRes = $ocr->extractAmountFromImage($fullPath);
+                $detectedAmount = (float) ($ocrRes['amount'] ?? 0);
+                if ($detectedAmount > 0 && ($request->boolean('read_abono_image') || $amount <= 0)) {
+                    $amount = $detectedAmount;
+                }
+            }
+        }
+
+        $redirectParams = ['tab' => 'history'];
+        if ($request->filled('q')) {
+            $redirectParams['q'] = (string) $request->input('q');
+        }
+        if ($request->filled('desde')) {
+            $redirectParams['desde'] = (string) $request->input('desde');
+        }
+        if ($request->filled('hasta')) {
+            $redirectParams['hasta'] = (string) $request->input('hasta');
+        }
+
+        if ($request->boolean('read_abono_image')) {
+            $redirectParams['abonar'] = $saleId;
+            if (!$uploadedNew) {
+                return redirect()->route('sales', $redirectParams)
+                    ->with('notice', 'Selecciona una imagen del comprobante primero');
+            }
+            $request->session()->flash('abono_draft', [
+                'amount' => $amount,
+                'mode' => $mode,
+                'image_url' => $imageUrl,
+            ]);
+            $msg = $detectedAmount > 0
+                ? 'Monto detectado de la imagen: ' . Icons::money($detectedAmount) . '. Presiona Guardar abono para aplicarlo.'
+                : 'Imagen cargada. Escribe el monto del abono y presiona Guardar abono.';
+            return redirect()->route('sales', $redirectParams)->with('notice', $msg);
+        }
+
+        $updated = $store->updateSaleAbono($saleId, $amount, $mode, $imageUrl);
+
+        if (!$updated) {
+            return redirect()->route('sales', $redirectParams)
+                ->with('notice', 'No se encontró la venta seleccionada');
+        }
+
+        $msg = $updated['status'] === 'Pago'
+            ? 'Venta ' . $updated['code'] . ' actualizada: ¡Quedó en estado PAGO (Paz y salvo)!'
+            : 'Abono actualizado en ' . $updated['code'] . ' · Abonado: ' . Icons::money($updated['paid']) . ' · Pendiente: ' . Icons::money($updated['debt']);
+
+        return redirect()->route('sales', $redirectParams)->with('notice', $msg);
+    }
+
+    public function saleInvoice(Request $request, TodoFiestasStore $store, int $id)
+    {
+        if (!$this->currentUser($request)) {
+            return redirect()->route('auth.login.form');
+        }
+
+        $sale = $store->getSaleById($id);
+        if (!$sale) {
+            return redirect()->route('sales', ['tab' => 'history'])
+                ->with('notice', 'No se encontró la factura de venta solicitada');
+        }
+
+        $settings = $store->getSettings();
+
+        return view('modules.invoice', [
+            'sale' => $sale,
+            'settings' => $settings,
+            'businessName' => $settings['business_name'] ?? 'Todo Fiestas Mariangel',
+            'ownerName' => 'Milena',
+            'location' => $settings['location'] ?? 'Salazar, Norte de Santander',
+            'autoPrint' => $request->boolean('print', true),
+        ]);
     }
 
     public function customers(Request $request, TodoFiestasStore $store)
@@ -943,6 +1131,23 @@ class SistemaController extends Controller
             }
         }
 
+        $editAbonoSupplier = null;
+        if ($request->filled('abonar')) {
+            $abId = (int) $request->query('abonar');
+            foreach ($allInvoices as $s) {
+                if ((int) $s['id'] === $abId) {
+                    $editAbonoSupplier = $s;
+                    break;
+                }
+            }
+        }
+
+        if ($request->boolean('limpiar_borrador')) {
+            $request->session()->forget('tfm_supplier_draft');
+        }
+
+        $supplierDraft = (array) $request->session()->get('tfm_supplier_draft', []);
+
         return view('modules.suppliers', array_merge($shared, [
             'search' => $search,
             'statusFilter' => $statusFilter,
@@ -955,31 +1160,249 @@ class SistemaController extends Controller
             'nextDue' => !empty($pendingItems) ? end($pendingItems)['due_date'] : 'Al día',
             'openSupplierModal' => $request->query('modal') === 'factura',
             'detailSupplier' => $detailSupplier,
+            'editAbonoSupplier' => $editAbonoSupplier,
+            'supplierDraft' => $supplierDraft,
         ]));
     }
 
-    public function saveSupplier(Request $request, TodoFiestasStore $store): RedirectResponse
+    public function saveSupplier(Request $request, TodoFiestasStore $store, ReceiptOcrService $ocr): RedirectResponse
     {
+        $draft = (array) $request->session()->get('tfm_supplier_draft', []);
+
+        $supplier = trim((string) $request->input('supplier', $draft['supplier'] ?? ''));
+        $phone = trim((string) $request->input('phone', $draft['phone'] ?? ''));
+        $document = trim((string) $request->input('document', $draft['document'] ?? ''));
+        $invoice = trim((string) $request->input('invoice', $draft['invoice'] ?? ''));
+        $date = trim((string) $request->input('date', $draft['date'] ?? ''));
+        $dueDate = trim((string) $request->input('due_date', $draft['due_date'] ?? ''));
+        $rawCredit = trim((string) $request->input('credit_amount', ''));
+        $rawCash = trim((string) $request->input('cash_amount', ''));
+        $creditAmount = $rawCredit !== '' ? $this->parseMoney($rawCredit) : (float) ($draft['credit_amount'] ?? 0);
+        $cashAmount = $rawCash !== '' ? $this->parseMoney($rawCash) : (float) ($draft['cash_amount'] ?? 0);
+        $imageUrl = (string) ($draft['image_url'] ?? '');
+
+        if ($request->boolean('remove_supplier_image')) {
+            $draft['image_url'] = '';
+            $request->session()->put('tfm_supplier_draft', $draft);
+            return redirect()->route('suppliers', ['modal' => 'factura'])
+                ->with('notice', 'Imagen de la factura quitada');
+        }
+
+        $uploadedNewImage = false;
+        $ocrData = [];
+        if ($request->hasFile('invoice_image')) {
+            $file = $request->file('invoice_image');
+            if ($file && $file->isValid()) {
+                $destDir = public_path('comprobantes');
+                if (!is_dir($destDir)) {
+                    mkdir($destDir, 0775, true);
+                }
+                $ext = strtolower($file->getClientOriginalExtension() ?: 'png');
+                $safeExt = in_array($ext, ['png', 'jpg', 'jpeg', 'webp', 'bmp'], true) ? $ext : 'png';
+                $fileName = 'prov_' . date('Ymd_His') . '_' . bin2hex(random_bytes(3)) . '.' . $safeExt;
+                $file->move($destDir, $fileName);
+                $fullPath = $destDir . DIRECTORY_SEPARATOR . $fileName;
+
+                $imageUrl = 'comprobantes/' . $fileName;
+                $uploadedNewImage = true;
+                $ocrData = $ocr->extractSupplierInvoiceData($fullPath);
+
+                if (!empty($ocrData['supplier']) && ($request->boolean('read_supplier_image') || $supplier === '')) {
+                    $supplier = $ocrData['supplier'];
+                }
+                if (!empty($ocrData['phone']) && ($request->boolean('read_supplier_image') || $phone === '')) {
+                    $phone = $ocrData['phone'];
+                }
+                if (!empty($ocrData['document']) && ($request->boolean('read_supplier_image') || $document === '')) {
+                    $document = $ocrData['document'];
+                }
+                if (!empty($ocrData['invoice']) && ($request->boolean('read_supplier_image') || $invoice === '')) {
+                    $invoice = $ocrData['invoice'];
+                }
+                if (!empty($ocrData['date']) && ($request->boolean('read_supplier_image') || $date === '')) {
+                    $date = $ocrData['date'];
+                }
+                if (!empty($ocrData['due_date']) && ($request->boolean('read_supplier_image') || $dueDate === '')) {
+                    $dueDate = $ocrData['due_date'];
+                }
+                if (($ocrData['credit_amount'] ?? 0) > 0 && ($request->boolean('read_supplier_image') || $creditAmount <= 0)) {
+                    $creditAmount = (float) $ocrData['credit_amount'];
+                }
+                if (($ocrData['cash_amount'] ?? 0) > 0 && ($request->boolean('read_supplier_image') || $cashAmount <= 0)) {
+                    $cashAmount = (float) $ocrData['cash_amount'];
+                }
+            }
+        }
+
+        // Si el proveedor coincide con uno del catálogo y faltan teléfono o documento, autocompletarlos
+        if ($supplier !== '' && ($phone === '' || $document === '')) {
+            foreach ($store->getProveedoresCatalog() as $catProv) {
+                if (mb_strtolower($catProv['name']) === mb_strtolower($supplier)) {
+                    if ($phone === '' && !empty($catProv['phone'])) {
+                        $phone = $catProv['phone'];
+                    }
+                    if ($document === '' && !empty($catProv['document'])) {
+                        $document = $catProv['document'];
+                    }
+                    break;
+                }
+            }
+        }
+
+        $draft = [
+            'supplier' => $supplier,
+            'phone' => $phone,
+            'document' => $document,
+            'credit_amount' => $creditAmount,
+            'cash_amount' => $cashAmount,
+            'invoice' => $invoice,
+            'date' => $date,
+            'due_date' => $dueDate,
+            'image_url' => $imageUrl,
+        ];
+        $request->session()->put('tfm_supplier_draft', $draft);
+
+        if ($request->boolean('read_supplier_image')) {
+            if (!$uploadedNewImage) {
+                return redirect()->route('suppliers', ['modal' => 'factura'])
+                    ->with('notice', 'Selecciona primero la imagen de la factura para extraer los datos');
+            }
+
+            $detectedFields = [];
+            if (!empty($ocrData['supplier'])) {
+                $detectedFields[] = 'Nombre';
+            }
+            if (!empty($ocrData['document'])) {
+                $detectedFields[] = 'Documento';
+            }
+            if (!empty($ocrData['phone'])) {
+                $detectedFields[] = 'Teléfono';
+            }
+            if (!empty($ocrData['invoice'])) {
+                $detectedFields[] = 'Factura';
+            }
+            if (($ocrData['credit_amount'] ?? 0) > 0 || ($ocrData['cash_amount'] ?? 0) > 0) {
+                $detectedFields[] = 'Monto';
+            }
+
+            $msg = !empty($detectedFields)
+                ? 'Datos extraídos de la imagen (' . implode(', ', $detectedFields) . '). Revisa o completa los campos y guarda.'
+                : 'Imagen cargada. Completa o verifica los datos en el formulario.';
+
+            return redirect()->route('suppliers', ['modal' => 'factura'])->with('notice', $msg);
+        }
+
+        $totalAmount = $creditAmount + $cashAmount;
+        if ($totalAmount <= 0 && $request->filled('amount')) {
+            $totalAmount = $this->parseMoney($request->input('amount'));
+        }
+
+        $type = $creditAmount > 0 ? 'Crédito' : 'Contado';
+
         $store->saveSupplierInvoice([
-            'supplier' => trim((string) $request->input('supplier', '')),
-            'phone' => trim((string) $request->input('phone', '')),
-            'email' => trim((string) $request->input('email', '')),
-            'address' => trim((string) $request->input('address', '')),
-            'invoice' => trim((string) $request->input('invoice', '')),
-            'date' => trim((string) $request->input('date', '')),
-            'type' => trim((string) $request->input('type', 'Crédito')),
-            'due_date' => trim((string) $request->input('due_date', '')),
-            'amount' => $this->parseMoney($request->input('amount')),
-            'observation' => trim((string) $request->input('observation', '')),
+            'supplier' => $supplier !== '' ? $supplier : 'Proveedor general',
+            'phone' => $phone,
+            'document' => $document,
+            'invoice' => $invoice,
+            'date' => $date,
+            'type' => $type,
+            'due_date' => $dueDate,
+            'credit_amount' => $creditAmount,
+            'cash_amount' => $cashAmount,
+            'amount' => $totalAmount,
+            'image_url' => $imageUrl,
         ]);
+
+        $request->session()->forget('tfm_supplier_draft');
 
         return redirect()->route('suppliers')->with('notice', 'Factura y proveedor guardados en la base de datos');
     }
 
     public function paySupplier(Request $request, TodoFiestasStore $store): RedirectResponse
     {
-        $code = $store->markSupplierInvoicePaid((int) $request->input('id', 0));
+        $id = (int) $request->input('id', 0);
+        $updated = $store->updateSupplierAbono($id, 0, 'pay_all');
+        $code = $updated['invoice'] ?? $store->markSupplierInvoicePaid($id);
         return redirect()->route('suppliers')->with('notice', 'Factura ' . $code . ' marcada como pagada');
+    }
+
+    public function saveSupplierAbono(Request $request, TodoFiestasStore $store, ReceiptOcrService $ocr): RedirectResponse
+    {
+        if (!$this->currentUser($request)) {
+            return redirect()->route('auth.login.form');
+        }
+
+        $facturaId = (int) $request->input('id', 0);
+        $mode = (string) $request->input('mode', 'add');
+        if (!in_array($mode, ['add', 'subtract', 'set_total', 'pay_all'], true)) {
+            $mode = 'add';
+        }
+
+        $rawAmount = (string) $request->input('amount', '0');
+        $amount = $this->parseMoney($rawAmount);
+        $imageUrl = trim((string) $request->input('current_image_url', ''));
+        $uploadedNew = false;
+        $detectedAmount = 0.0;
+
+        if ($request->hasFile('abono_image')) {
+            $file = $request->file('abono_image');
+            if ($file && $file->isValid()) {
+                $destDir = public_path('comprobantes');
+                if (!is_dir($destDir)) {
+                    mkdir($destDir, 0775, true);
+                }
+                $ext = strtolower($file->getClientOriginalExtension() ?: 'png');
+                $safeExt = in_array($ext, ['png', 'jpg', 'jpeg', 'webp', 'bmp'], true) ? $ext : 'png';
+                $fileName = 'abono_p_' . date('Ymd_His') . '_' . bin2hex(random_bytes(3)) . '.' . $safeExt;
+                $file->move($destDir, $fileName);
+                $fullPath = $destDir . DIRECTORY_SEPARATOR . $fileName;
+
+                $imageUrl = 'comprobantes/' . $fileName;
+                $uploadedNew = true;
+                $ocrRes = $ocr->extractAmountFromImage($fullPath);
+                $detectedAmount = (float) ($ocrRes['amount'] ?? 0);
+                if ($detectedAmount > 0 && ($request->boolean('read_abono_image') || $amount <= 0)) {
+                    $amount = $detectedAmount;
+                }
+            }
+        }
+
+        $redirectParams = [];
+        if ($request->filled('q')) {
+            $redirectParams['q'] = (string) $request->input('q');
+        }
+        if ($request->filled('estado')) {
+            $redirectParams['estado'] = (string) $request->input('estado');
+        }
+
+        if ($request->boolean('read_abono_image')) {
+            $redirectParams['abonar'] = $facturaId;
+            if (!$uploadedNew) {
+                return redirect()->route('suppliers', $redirectParams)
+                    ->with('notice', 'Selecciona primero la imagen del comprobante de abono');
+            }
+            $request->session()->flash('supplier_abono_draft', [
+                'amount' => $amount,
+                'mode' => $mode,
+                'image_url' => $imageUrl,
+            ]);
+            $msg = $detectedAmount > 0
+                ? 'Monto detectado de la imagen: ' . Icons::money($detectedAmount) . '. Presiona Guardar abono para aplicarlo.'
+                : 'Imagen cargada. Escribe el monto del abono y presiona Guardar abono.';
+            return redirect()->route('suppliers', $redirectParams)->with('notice', $msg);
+        }
+
+        $updated = $store->updateSupplierAbono($facturaId, $amount, $mode, $imageUrl);
+        if (!$updated) {
+            return redirect()->route('suppliers', $redirectParams)
+                ->with('notice', 'No se encontró la factura de proveedor seleccionada');
+        }
+
+        $msg = $updated['status'] === 'Pagado'
+            ? 'Factura ' . $updated['invoice'] . ' actualizada: ¡Quedó Pagada (Paz y salvo)!'
+            : 'Abono actualizado en factura ' . $updated['invoice'] . ' · Abonado: ' . Icons::money($updated['paid']) . ' · Debe: ' . Icons::money($updated['debt']);
+
+        return redirect()->route('suppliers', $redirectParams)->with('notice', $msg);
     }
 
     public function expenses(Request $request, TodoFiestasStore $store)
@@ -993,6 +1416,11 @@ class SistemaController extends Controller
         $allExpenses = $store->getExpenses();
         $search = trim((string) $request->query('q', ''));
         $concept = (string) $request->query('concepto', 'Todos los conceptos');
+        $dateFrom = trim((string) $request->query('desde', ''));
+        $dateTo = trim((string) $request->query('hasta', ''));
+        if ($dateFrom !== '' && $dateTo !== '' && $dateFrom > $dateTo) {
+            [$dateFrom, $dateTo] = [$dateTo, $dateFrom];
+        }
 
         $defaultConcepts = ['Servicios', 'Arriendo', 'Transporte', 'Papelería'];
         $dbConcepts = array_values(array_unique(array_map(fn ($e) => $e['concept'], $allExpenses)));
@@ -1006,19 +1434,26 @@ class SistemaController extends Controller
         $todaySum = array_sum(array_map(fn ($e) => (float) ($e['total'] ?? 0), $todayExpenses));
         $monthSum = array_sum(array_map(fn ($e) => (float) ($e['total'] ?? 0), $monthExpenses));
 
-        $filtered = array_values(array_filter($allExpenses, function (array $e) use ($search, $concept) {
+        $filtered = array_values(array_filter($allExpenses, function (array $e) use ($search, $concept, $dateFrom, $dateTo) {
             $q = mb_strtolower($search);
             $matchSearch = $q === ''
                 || str_contains(mb_strtolower($e['description']), $q)
                 || str_contains(mb_strtolower($e['concept']), $q)
                 || str_contains(mb_strtolower($e['user_name']), $q);
             $matchConcept = $concept === 'Todos los conceptos' || $e['concept'] === $concept;
-            return $matchSearch && $matchConcept;
+            $expDate = (string) ($e['iso_date'] ?? '');
+            $matchFrom = $dateFrom === '' || ($expDate !== '' && $expDate >= $dateFrom);
+            $matchTo = $dateTo === '' || ($expDate !== '' && $expDate <= $dateTo);
+            return $matchSearch && $matchConcept && $matchFrom && $matchTo;
         }));
+        $rangeTotal = array_sum(array_map(fn ($e) => (float) ($e['total'] ?? 0), $filtered));
 
         return view('modules.expenses', array_merge($shared, [
             'search' => $search,
             'concept' => $concept,
+            'dateFrom' => $dateFrom,
+            'dateTo' => $dateTo,
+            'rangeTotal' => $rangeTotal,
             'concepts' => $concepts,
             'expenses' => $filtered,
             'todayCount' => count($todayExpenses),

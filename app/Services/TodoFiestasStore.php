@@ -22,6 +22,8 @@ class TodoFiestasStore
             'location' => 'Salazar, Norte de Santander',
             'default_min_stock' => 10,
             'sale_methods' => [],
+            'sale_credits' => [],
+            'supplier_invoices_meta' => [],
         ];
 
         if (!file_exists($this->settingsPath)) {
@@ -356,6 +358,7 @@ class TodoFiestasStore
     {
         $settings = $this->getSettings();
         $methodsMap = is_array($settings['sale_methods'] ?? null) ? $settings['sale_methods'] : [];
+        $creditsMap = is_array($settings['sale_credits'] ?? null) ? $settings['sale_credits'] : [];
         $todayIso = Carbon::now('America/Bogota')->toDateString();
 
         $rows = DB::table('ventas as v')
@@ -377,11 +380,14 @@ class TodoFiestasStore
             ->orderBy('v.id_venta', 'desc')
             ->get();
 
-        return $rows->map(function ($s) use ($methodsMap, $todayIso) {
+        return $rows->map(function ($s) use ($methodsMap, $creditsMap, $todayIso) {
             $dt = $s->fecha ? Carbon::parse($s->fecha, 'America/Bogota') : Carbon::now('America/Bogota');
             $shortDate = $dt->format('d') . ' ' . Icons::shortMonthName((int) $dt->month);
             $timeFormatted = $dt->format('h:i') . ($dt->format('A') === 'AM' ? ' a. m.' : ' p. m.');
             $code = 'V-' . str_pad((string) $s->id_venta, 4, '0', STR_PAD_LEFT);
+            $total = (float) $s->total;
+            $method = (string) ($methodsMap[(string) $s->id_venta] ?? 'Efectivo');
+            $creditInfo = $this->resolveSaleCreditInfo((int) $s->id_venta, $total, $method, $creditsMap[(string) $s->id_venta] ?? null);
 
             return [
                 'raw_id' => (int) $s->id_venta,
@@ -396,11 +402,189 @@ class TodoFiestasStore
                 'customer' => (string) ($s->cliente_nombre ?: 'Cliente general'),
                 'seller' => (string) ($s->usuario_nombre ?: ''),
                 'items_count' => (int) $s->total_items,
-                'method' => (string) ($methodsMap[(string) $s->id_venta] ?? 'Efectivo'),
-                'total' => (float) $s->total,
+                'method' => $creditInfo['formatted_method'],
+                'total' => $total,
+                'is_credit' => $creditInfo['is_credit'],
+                'credit_type' => $creditInfo['type'],
+                'paid_amount' => $creditInfo['paid'],
+                'debt_amount' => $creditInfo['debt'],
+                'payment_status' => $creditInfo['status'],
+                'abonos' => $creditInfo['abonos'],
                 'today' => $dt->toDateString() === $todayIso,
             ];
         })->all();
+    }
+
+    public function getSaleById(int $saleId): ?array
+    {
+        $row = DB::table('ventas as v')
+            ->leftJoin('clientes as c', 'v.id_cliente', '=', 'c.id_cliente')
+            ->leftJoin('usuarios as u', 'v.id_usuario', '=', 'u.id_usuario')
+            ->select(
+                'v.id_venta',
+                'v.id_cliente',
+                'v.id_usuario',
+                'v.fecha',
+                'v.total',
+                'c.nombre as cliente_nombre',
+                'c.cedula as cliente_cedula',
+                'c.telefono as cliente_telefono',
+                'u.nombre as usuario_nombre'
+            )
+            ->where('v.id_venta', $saleId)
+            ->first();
+
+        if (!$row) {
+            return null;
+        }
+
+        $itemsRows = DB::table('detalle_venta as dv')
+            ->leftJoin('productos as p', 'dv.id_producto', '=', 'p.id_producto')
+            ->select(
+                'dv.id_producto',
+                'dv.cantidad',
+                'dv.precio_unitario',
+                'dv.subtotal',
+                'p.nombre as producto_nombre',
+                'p.codigo_barras as producto_codigo'
+            )
+            ->where('dv.id_venta', $saleId)
+            ->get();
+
+        $items = $itemsRows->map(fn ($it) => [
+            'id' => (int) $it->id_producto,
+            'name' => (string) ($it->producto_nombre ?: ('Producto #' . $it->id_producto)),
+            'code' => (string) ($it->producto_codigo ?? ''),
+            'qty' => (int) $it->cantidad,
+            'price' => (float) $it->precio_unitario,
+            'subtotal' => (float) $it->subtotal,
+        ])->all();
+
+        $settings = $this->getSettings();
+        $methodsMap = is_array($settings['sale_methods'] ?? null) ? $settings['sale_methods'] : [];
+        $creditsMap = is_array($settings['sale_credits'] ?? null) ? $settings['sale_credits'] : [];
+
+        $dt = $row->fecha ? Carbon::parse($row->fecha, 'America/Bogota') : Carbon::now('America/Bogota');
+        $fullDate = $dt->format('d') . ' de ' . Icons::monthName((int) $dt->month) . ' de ' . $dt->year;
+        $shortDate = $dt->format('d') . ' ' . Icons::shortMonthName((int) $dt->month) . ' ' . $dt->year;
+        $timeFormatted = $dt->format('h:i') . ($dt->format('A') === 'AM' ? ' a. m.' : ' p. m.');
+        $code = 'V-' . str_pad((string) $row->id_venta, 4, '0', STR_PAD_LEFT);
+        $total = (float) $row->total;
+        $rawMethod = (string) ($methodsMap[(string) $row->id_venta] ?? 'Efectivo');
+        $creditInfo = $this->resolveSaleCreditInfo((int) $row->id_venta, $total, $rawMethod, $creditsMap[(string) $row->id_venta] ?? null);
+
+        $itemsSubtotal = array_sum(array_map(fn ($i) => (float) $i['subtotal'], $items));
+        $discount = max(0.0, $itemsSubtotal - $total);
+
+        return [
+            'raw_id' => (int) $row->id_venta,
+            'id' => $code,
+            'date' => $shortDate,
+            'full_date' => $fullDate,
+            'time' => $timeFormatted,
+            'iso_date' => $dt->toDateString(),
+            'customer' => (string) ($row->cliente_nombre ?: 'Cliente general'),
+            'customer_document' => (string) ($row->cliente_cedula ?? ''),
+            'customer_phone' => (string) ($row->cliente_telefono ?? ''),
+            'seller' => (string) ($row->usuario_nombre ?: 'Milena'),
+            'items' => $items,
+            'items_count' => array_sum(array_map(fn ($i) => (int) $i['qty'], $items)),
+            'subtotal' => $itemsSubtotal > 0 ? $itemsSubtotal : $total,
+            'discount' => $discount,
+            'total' => $total,
+            'raw_method' => $rawMethod,
+            'method' => $creditInfo['formatted_method'],
+            'is_credit' => $creditInfo['is_credit'],
+            'credit_type' => $creditInfo['type'],
+            'paid_amount' => $creditInfo['paid'],
+            'debt_amount' => $creditInfo['debt'],
+            'payment_status' => $creditInfo['status'],
+            'abonos' => $creditInfo['abonos'],
+        ];
+    }
+
+    public function resolveSaleCreditInfo(int $saleId, float $total, string $method, ?array $storedCredit = null): array
+    {
+        if (is_array($storedCredit) && !empty($storedCredit['type'])) {
+            $type = (string) $storedCredit['type'];
+            $paid = min($total, max(0.0, (float) ($storedCredit['paid'] ?? 0)));
+            $debt = max(0.0, $total - $paid);
+            $status = $debt <= 0.01 ? 'Pago' : 'Pendiente';
+            $abonos = is_array($storedCredit['abonos'] ?? null) ? $storedCredit['abonos'] : [];
+            $formattedMethod = $this->formatCreditMethodLabel($type, $paid, $debt);
+
+            return [
+                'is_credit' => true,
+                'type' => $type,
+                'paid' => $paid,
+                'debt' => $debt,
+                'status' => $status,
+                'abonos' => $abonos,
+                'formatted_method' => $formattedMethod,
+            ];
+        }
+
+        if (stripos($method, 'Credi-contado') !== false) {
+            $paid = 0.0;
+            $debt = $total;
+            if (preg_match('/Contado:\s*\$\s*([\d.]+)/iu', $method, $mPaid)) {
+                $paid = (float) str_replace('.', '', $mPaid[1]);
+            }
+            if (preg_match('/Debe:\s*\$\s*([\d.]+)/iu', $method, $mDebt)) {
+                $debt = (float) str_replace('.', '', $mDebt[1]);
+            } else {
+                $debt = max(0.0, $total - $paid);
+            }
+            $paid = min($total, max(0.0, $total - $debt));
+            $status = $debt <= 0.01 ? 'Pago' : 'Pendiente';
+
+            return [
+                'is_credit' => true,
+                'type' => 'Credi-contado',
+                'paid' => $paid,
+                'debt' => $debt,
+                'status' => $status,
+                'abonos' => [],
+                'formatted_method' => $this->formatCreditMethodLabel('Credi-contado', $paid, $debt),
+            ];
+        }
+
+        if (stripos($method, 'Crédito') !== false || stripos($method, 'Credito') !== false) {
+            $debt = $total;
+            if (preg_match('/Debe:\s*\$\s*([\d.]+)/iu', $method, $mDebt)) {
+                $debt = (float) str_replace('.', '', $mDebt[1]);
+            }
+            $paid = min($total, max(0.0, $total - $debt));
+            $status = $debt <= 0.01 ? 'Pago' : 'Pendiente';
+
+            return [
+                'is_credit' => true,
+                'type' => 'Crédito',
+                'paid' => $paid,
+                'debt' => $debt,
+                'status' => $status,
+                'abonos' => [],
+                'formatted_method' => $this->formatCreditMethodLabel('Crédito', $paid, $debt),
+            ];
+        }
+
+        return [
+            'is_credit' => false,
+            'type' => '',
+            'paid' => $total,
+            'debt' => 0.0,
+            'status' => 'Pago',
+            'abonos' => [],
+            'formatted_method' => $method,
+        ];
+    }
+
+    private function formatCreditMethodLabel(string $type, float $paid, float $debt): string
+    {
+        if ($type === 'Credi-contado') {
+            return 'Credi-contado (Abonado: ' . Icons::money($paid) . ' · Debe: ' . Icons::money($debt) . ')';
+        }
+        return 'Crédito (Abonado: ' . Icons::money($paid) . ' · Debe: ' . Icons::money($debt) . ')';
     }
 
     public function registerSale(array $cart, ?int $customerId, int $userId, float $total, string $method): array
@@ -472,8 +656,34 @@ class TodoFiestasStore
 
         $settings = $this->getSettings();
         $methods = is_array($settings['sale_methods'] ?? null) ? $settings['sale_methods'] : [];
+        $credits = is_array($settings['sale_credits'] ?? null) ? $settings['sale_credits'] : [];
+
+        $creditInfo = $this->resolveSaleCreditInfo((int) $result['sale_id'], $total, $method, null);
+        if ($creditInfo['is_credit']) {
+            $abonos = [];
+            if ($creditInfo['paid'] > 0) {
+                $abonos[] = [
+                    'amount' => $creditInfo['paid'],
+                    'date' => $now->format('d') . ' ' . Icons::shortMonthName((int) $now->month) . ' · ' . $now->format('h:i') . ($now->format('A') === 'AM' ? ' a. m.' : ' p. m.'),
+                    'note' => 'Pago inicial al contado',
+                ];
+            }
+            $credits[(string) $result['sale_id']] = [
+                'type' => $creditInfo['type'],
+                'total' => $total,
+                'paid' => $creditInfo['paid'],
+                'debt' => $creditInfo['debt'],
+                'status' => $creditInfo['status'],
+                'abonos' => $abonos,
+            ];
+            $method = $creditInfo['formatted_method'];
+        }
+
         $methods[(string) $result['sale_id']] = $method;
-        $this->saveSettings(['sale_methods' => $methods]);
+        $this->saveSettings([
+            'sale_methods' => $methods,
+            'sale_credits' => $credits,
+        ]);
 
         $customerName = 'Cliente general';
         if ($customerId) {
@@ -484,6 +694,7 @@ class TodoFiestasStore
         }
 
         return [
+            'raw_id' => (int) $result['sale_id'],
             'id' => $result['sale_code'],
             'date' => $now->format('d') . ' ' . Icons::shortMonthName((int) $now->month),
             'time' => $now->format('h:i') . ($now->format('A') === 'AM' ? ' a. m.' : ' p. m.'),
@@ -492,7 +703,110 @@ class TodoFiestasStore
             'items_count' => $result['items_count'],
             'method' => $method,
             'total' => $total,
+            'is_credit' => $creditInfo['is_credit'],
+            'credit_type' => $creditInfo['type'],
+            'paid_amount' => $creditInfo['paid'],
+            'debt_amount' => $creditInfo['debt'],
+            'payment_status' => $creditInfo['status'],
             'today' => true,
+        ];
+    }
+
+    public function updateSaleAbono(int $saleId, float $amount, string $mode = 'add', string $imageUrl = ''): ?array
+    {
+        $saleRow = DB::table('ventas')->where('id_venta', $saleId)->first();
+        if (!$saleRow) {
+            return null;
+        }
+
+        $total = (float) $saleRow->total;
+        $settings = $this->getSettings();
+        $methods = is_array($settings['sale_methods'] ?? null) ? $settings['sale_methods'] : [];
+        $credits = is_array($settings['sale_credits'] ?? null) ? $settings['sale_credits'] : [];
+
+        $currentMethod = (string) ($methods[(string) $saleId] ?? 'Efectivo');
+        $currentCredit = $this->resolveSaleCreditInfo($saleId, $total, $currentMethod, $credits[(string) $saleId] ?? null);
+
+        $type = $currentCredit['is_credit'] ? $currentCredit['type'] : 'Crédito';
+        $previousPaid = (float) $currentCredit['paid'];
+        $abonos = is_array($currentCredit['abonos'] ?? null) ? $currentCredit['abonos'] : [];
+
+        $now = Carbon::now('America/Bogota');
+        $stamp = $now->format('d') . ' ' . Icons::shortMonthName((int) $now->month) . ' · ' . $now->format('h:i') . ($now->format('A') === 'AM' ? ' a. m.' : ' p. m.');
+
+        if ($mode === 'pay_all') {
+            $newPaid = $total;
+            $added = max(0.0, $total - $previousPaid);
+            if ($added > 0) {
+                $abonos[] = [
+                    'amount' => $added,
+                    'date' => $stamp,
+                    'note' => 'Pago total de saldo (Paz y salvo)',
+                    'image_url' => $imageUrl,
+                ];
+            }
+        } elseif ($mode === 'subtract') {
+            $sub = max(0.0, $amount);
+            $newPaid = max(0.0, $previousPaid - $sub);
+            $effectiveSub = max(0.0, $previousPaid - $newPaid);
+            if ($effectiveSub > 0) {
+                $abonos[] = [
+                    'amount' => -$effectiveSub,
+                    'date' => $stamp,
+                    'note' => 'Resta / Ajuste de abono',
+                    'image_url' => $imageUrl,
+                ];
+            }
+        } elseif ($mode === 'set_total') {
+            $newPaid = min($total, max(0.0, $amount));
+            $abonos[] = [
+                'amount' => $newPaid,
+                'date' => $stamp,
+                'note' => 'Abono total editado a ' . Icons::money($newPaid),
+                'image_url' => $imageUrl,
+            ];
+        } else {
+            $added = max(0.0, $amount);
+            $newPaid = min($total, $previousPaid + $added);
+            $effectiveAdded = max(0.0, $newPaid - $previousPaid);
+            if ($effectiveAdded > 0) {
+                $abonos[] = [
+                    'amount' => $effectiveAdded,
+                    'date' => $stamp,
+                    'note' => 'Abono sumado',
+                    'image_url' => $imageUrl,
+                ];
+            }
+        }
+
+        $newDebt = max(0.0, $total - $newPaid);
+        $newStatus = $newDebt <= 0.01 ? 'Pago' : 'Pendiente';
+        $formattedMethod = $this->formatCreditMethodLabel($type, $newPaid, $newDebt);
+
+        $credits[(string) $saleId] = [
+            'type' => $type,
+            'total' => $total,
+            'paid' => $newPaid,
+            'debt' => $newDebt,
+            'status' => $newStatus,
+            'abonos' => $abonos,
+        ];
+        $methods[(string) $saleId] = $formattedMethod;
+
+        $this->saveSettings([
+            'sale_methods' => $methods,
+            'sale_credits' => $credits,
+        ]);
+
+        return [
+            'sale_id' => $saleId,
+            'code' => 'V-' . str_pad((string) $saleId, 4, '0', STR_PAD_LEFT),
+            'type' => $type,
+            'total' => $total,
+            'paid' => $newPaid,
+            'debt' => $newDebt,
+            'status' => $newStatus,
+            'method' => $formattedMethod,
         ];
     }
 
@@ -537,6 +851,7 @@ class TodoFiestasStore
                 'id' => (int) $p->id_proveedor,
                 'name' => (string) $p->nombre,
                 'phone' => (string) ($p->telefono ?? ''),
+                'document' => (string) ($p->correo ?? ''),
                 'email' => (string) ($p->correo ?? ''),
                 'address' => (string) ($p->direccion ?? ''),
             ])->all();
@@ -544,6 +859,9 @@ class TodoFiestasStore
 
     public function getSupplierInvoices(): array
     {
+        $settings = $this->getSettings();
+        $metaMap = is_array($settings['supplier_invoices_meta'] ?? null) ? $settings['supplier_invoices_meta'] : [];
+
         $rows = DB::table('facturas_proveedor as fp')
             ->join('proveedores as p', 'fp.id_proveedor', '=', 'p.id_proveedor')
             ->select(
@@ -562,38 +880,65 @@ class TodoFiestasStore
             ->orderBy('fp.id_factura', 'desc')
             ->get();
 
-        return $rows->map(function ($r) {
+        return $rows->map(function ($r) use ($metaMap) {
             $obs = (string) ($r->observacion ?? '');
+            $meta = is_array($metaMap[(string) $r->id_factura] ?? null) ? $metaMap[(string) $r->id_factura] : [];
+
             $isPending = stripos($obs, 'Pendiente') !== false;
             $isCredit = stripos($obs, 'Crédito') !== false || stripos($obs, 'Credito') !== false;
 
             $dueDate = '—';
             if (preg_match('/Vence:\s*([0-9]{4}-[0-9]{2}-[0-9]{2})/i', $obs, $m)) {
                 $dueDate = $this->formatShortDate($m[1]);
+            } elseif (!empty($meta['due_date'])) {
+                $dueDate = $this->formatShortDate((string) $meta['due_date']);
             }
 
             $dt = $r->fecha ? Carbon::parse($r->fecha, 'America/Bogota') : Carbon::now('America/Bogota');
             $formattedDate = $dt->format('d') . ' ' . Icons::shortMonthName((int) $dt->month) . ' ' . $dt->year;
 
+            $document = (string) ($meta['document'] ?? $r->proveedor_correo ?? '');
             $contactParts = array_filter([
+                $document !== '' ? ('Doc: ' . $document) : null,
                 $r->proveedor_telefono ?: null,
-                $r->proveedor_correo ?: null,
             ]);
+
+            $totalAmount = (float) $r->total;
+            $creditAmount = isset($meta['credit_amount']) ? (float) $meta['credit_amount'] : ($isCredit ? $totalAmount : 0.0);
+            $cashAmount = isset($meta['cash_amount']) ? (float) $meta['cash_amount'] : ($isCredit ? 0.0 : $totalAmount);
+
+            if (isset($meta['paid_amount']) || isset($meta['debt_amount'])) {
+                $paidAmount = min($totalAmount, max(0.0, (float) ($meta['paid_amount'] ?? $cashAmount)));
+                $debtAmount = max(0.0, $totalAmount - $paidAmount);
+            } else {
+                $paidAmount = $isPending ? min($totalAmount, max(0.0, $cashAmount)) : $totalAmount;
+                $debtAmount = max(0.0, $totalAmount - $paidAmount);
+            }
+
+            $effectiveStatus = $debtAmount <= 0.01 ? 'Pagado' : 'Pendiente';
+            $abonos = is_array($meta['abonos'] ?? null) ? $meta['abonos'] : [];
 
             return [
                 'id' => (int) $r->id_factura,
                 'supplier_id' => (int) $r->id_proveedor,
                 'supplier' => (string) $r->proveedor_nombre,
-                'contact' => !empty($contactParts) ? implode(' · ', $contactParts) : ((string) ($r->proveedor_direccion ?: 'Proveedor registrado')),
+                'contact' => !empty($contactParts) ? implode(' · ', $contactParts) : 'Proveedor registrado',
                 'phone' => (string) ($r->proveedor_telefono ?? ''),
-                'email' => (string) ($r->proveedor_correo ?? ''),
+                'document' => $document,
+                'email' => $document,
                 'address' => (string) ($r->proveedor_direccion ?? ''),
                 'invoice' => (string) ($r->numero_factura ?: ('FP-' . $r->id_factura)),
                 'date' => $formattedDate,
                 'due_date' => $dueDate,
                 'type' => $isCredit ? 'Crédito' : 'Contado',
-                'status' => $isPending ? 'Pendiente' : 'Pagado',
-                'amount' => (float) $r->total,
+                'status' => $effectiveStatus,
+                'amount' => $totalAmount,
+                'credit_amount' => $debtAmount,
+                'cash_amount' => $paidAmount,
+                'paid_amount' => $paidAmount,
+                'debt_amount' => $debtAmount,
+                'abonos' => $abonos,
+                'image_url' => (string) ($meta['image_url'] ?? ''),
                 'observation' => $obs,
             ];
         })->all();
@@ -601,10 +946,10 @@ class TodoFiestasStore
 
     public function saveSupplierInvoice(array $payload): int
     {
-        return DB::transaction(function () use ($payload) {
+        $facturaId = DB::transaction(function () use ($payload) {
             $supplierName = trim((string) ($payload['supplier'] ?? ''));
             $phone = trim((string) ($payload['phone'] ?? ''));
-            $email = trim((string) ($payload['email'] ?? ''));
+            $document = trim((string) ($payload['document'] ?? $payload['email'] ?? ''));
             $address = trim((string) ($payload['address'] ?? ''));
 
             $existing = DB::table('proveedores')
@@ -617,8 +962,8 @@ class TodoFiestasStore
                 if ($phone !== '') {
                     $updates['telefono'] = $phone;
                 }
-                if ($email !== '') {
-                    $updates['correo'] = $email;
+                if ($document !== '') {
+                    $updates['correo'] = $document;
                 }
                 if ($address !== '') {
                     $updates['direccion'] = $address;
@@ -630,14 +975,25 @@ class TodoFiestasStore
                 $provId = (int) DB::table('proveedores')->insertGetId([
                     'nombre' => $supplierName,
                     'telefono' => $phone !== '' ? $phone : null,
-                    'correo' => $email !== '' ? $email : null,
+                    'correo' => $document !== '' ? $document : null,
                     'direccion' => $address !== '' ? $address : null,
                 ]);
             }
 
-            $type = ($payload['type'] ?? 'Contado') === 'Crédito' ? 'Crédito' : 'Contado';
-            $status = $type === 'Contado' ? 'Pagado' : 'Pendiente';
+            $creditAmount = max(0.0, (float) ($payload['credit_amount'] ?? 0));
+            $cashAmount = max(0.0, (float) ($payload['cash_amount'] ?? 0));
+            $totalAmount = (float) ($payload['amount'] ?? 0);
+            if ($totalAmount <= 0) {
+                $totalAmount = $creditAmount + $cashAmount;
+            }
+
+            $type = ($creditAmount > 0 || ($payload['type'] ?? '') === 'Crédito' && $cashAmount <= 0) ? 'Crédito' : 'Contado';
+            $status = $creditAmount > 0 || $type === 'Crédito' ? 'Pendiente' : 'Pagado';
+
             $obsParts = [$type, $status];
+            if ($document !== '') {
+                $obsParts[] = 'Doc: ' . $document;
+            }
             if ($type === 'Crédito' && !empty($payload['due_date'])) {
                 $obsParts[] = 'Vence: ' . $payload['due_date'];
             }
@@ -653,10 +1009,145 @@ class TodoFiestasStore
                 'id_proveedor' => $provId,
                 'numero_factura' => $payload['invoice'] !== '' ? $payload['invoice'] : null,
                 'fecha' => $dateSql,
-                'total' => (float) ($payload['amount'] ?? 0),
+                'total' => $totalAmount,
                 'observacion' => mb_substr(implode(' | ', $obsParts), 0, 255),
             ]);
         });
+
+        $settings = $this->getSettings();
+        $metaMap = is_array($settings['supplier_invoices_meta'] ?? null) ? $settings['supplier_invoices_meta'] : [];
+        $initCredit = max(0.0, (float) ($payload['credit_amount'] ?? 0));
+        $initCash = max(0.0, (float) ($payload['cash_amount'] ?? 0));
+        $abonos = [];
+        if ($initCash > 0) {
+            $now = Carbon::now('America/Bogota');
+            $abonos[] = [
+                'amount' => $initCash,
+                'date' => $now->format('d') . ' ' . Icons::shortMonthName((int) $now->month) . ' · ' . $now->format('h:i') . ($now->format('A') === 'AM' ? ' a. m.' : ' p. m.'),
+                'note' => 'Pago inicial de contado',
+                'image_url' => trim((string) ($payload['image_url'] ?? '')),
+            ];
+        }
+        $metaMap[(string) $facturaId] = [
+            'document' => trim((string) ($payload['document'] ?? '')),
+            'credit_amount' => $initCredit,
+            'cash_amount' => $initCash,
+            'paid_amount' => $initCash,
+            'debt_amount' => $initCredit,
+            'abonos' => $abonos,
+            'due_date' => trim((string) ($payload['due_date'] ?? '')),
+            'image_url' => trim((string) ($payload['image_url'] ?? '')),
+        ];
+        $this->saveSettings(['supplier_invoices_meta' => $metaMap]);
+
+        return $facturaId;
+    }
+
+    public function updateSupplierAbono(int $facturaId, float $amount, string $mode = 'add', string $imageUrl = ''): ?array
+    {
+        $row = DB::table('facturas_proveedor')->where('id_factura', $facturaId)->first();
+        if (!$row) {
+            return null;
+        }
+
+        $total = (float) $row->total;
+        $obs = (string) ($row->observacion ?? '');
+        $isPending = stripos($obs, 'Pendiente') !== false;
+
+        $settings = $this->getSettings();
+        $metaMap = is_array($settings['supplier_invoices_meta'] ?? null) ? $settings['supplier_invoices_meta'] : [];
+        $meta = is_array($metaMap[(string) $facturaId] ?? null) ? $metaMap[(string) $facturaId] : [];
+
+        $previousPaid = isset($meta['paid_amount'])
+            ? (float) $meta['paid_amount']
+            : (isset($meta['cash_amount']) ? (float) $meta['cash_amount'] : ($isPending ? 0.0 : $total));
+        $previousPaid = min($total, max(0.0, $previousPaid));
+        $abonos = is_array($meta['abonos'] ?? null) ? $meta['abonos'] : [];
+
+        $now = Carbon::now('America/Bogota');
+        $stamp = $now->format('d') . ' ' . Icons::shortMonthName((int) $now->month) . ' · ' . $now->format('h:i') . ($now->format('A') === 'AM' ? ' a. m.' : ' p. m.');
+
+        if ($mode === 'pay_all') {
+            $newPaid = $total;
+            $added = max(0.0, $total - $previousPaid);
+            if ($added > 0) {
+                $abonos[] = [
+                    'amount' => $added,
+                    'date' => $stamp,
+                    'note' => 'Pago total de saldo (Paz y salvo)',
+                    'image_url' => $imageUrl,
+                ];
+            }
+        } elseif ($mode === 'subtract') {
+            $sub = max(0.0, $amount);
+            $newPaid = max(0.0, $previousPaid - $sub);
+            $effectiveSub = max(0.0, $previousPaid - $newPaid);
+            if ($effectiveSub > 0) {
+                $abonos[] = [
+                    'amount' => -$effectiveSub,
+                    'date' => $stamp,
+                    'note' => 'Resta / Ajuste de abono',
+                    'image_url' => $imageUrl,
+                ];
+            }
+        } elseif ($mode === 'set_total') {
+            $newPaid = min($total, max(0.0, $amount));
+            $abonos[] = [
+                'amount' => $newPaid,
+                'date' => $stamp,
+                'note' => 'Total abonado editado a ' . Icons::money($newPaid),
+                'image_url' => $imageUrl,
+            ];
+        } else {
+            $added = max(0.0, $amount);
+            $newPaid = min($total, $previousPaid + $added);
+            $effectiveAdded = max(0.0, $newPaid - $previousPaid);
+            if ($effectiveAdded > 0) {
+                $abonos[] = [
+                    'amount' => $effectiveAdded,
+                    'date' => $stamp,
+                    'note' => 'Abono sumado',
+                    'image_url' => $imageUrl,
+                ];
+            }
+        }
+
+        $newDebt = max(0.0, $total - $newPaid);
+        $newStatus = $newDebt <= 0.01 ? 'Pagado' : 'Pendiente';
+
+        if ($newStatus === 'Pagado') {
+            $newObs = stripos($obs, 'Pendiente') !== false
+                ? str_ireplace('Pendiente', 'Pagado', $obs)
+                : (stripos($obs, 'Pagado') !== false ? $obs : trim($obs . ' | Pagado', ' |'));
+        } else {
+            $newObs = stripos($obs, 'Pagado') !== false
+                ? str_ireplace('Pagado', 'Pendiente', $obs)
+                : (stripos($obs, 'Pendiente') !== false ? $obs : trim($obs . ' | Pendiente', ' |'));
+        }
+
+        DB::table('facturas_proveedor')
+            ->where('id_factura', $facturaId)
+            ->update(['observacion' => mb_substr($newObs, 0, 255)]);
+
+        $meta['paid_amount'] = $newPaid;
+        $meta['debt_amount'] = $newDebt;
+        $meta['cash_amount'] = $newPaid;
+        $meta['credit_amount'] = $newDebt;
+        $meta['abonos'] = $abonos;
+        if ($imageUrl !== '' && empty($meta['image_url'])) {
+            $meta['image_url'] = $imageUrl;
+        }
+        $metaMap[(string) $facturaId] = $meta;
+        $this->saveSettings(['supplier_invoices_meta' => $metaMap]);
+
+        return [
+            'id' => $facturaId,
+            'invoice' => (string) ($row->numero_factura ?: ('FP-' . $row->id_factura)),
+            'total' => $total,
+            'paid' => $newPaid,
+            'debt' => $newDebt,
+            'status' => $newStatus,
+        ];
     }
 
     public function markSupplierInvoicePaid(int $facturaId): string

@@ -27,6 +27,8 @@ Route::post('/ventas/carrito/quitar', [SistemaController::class, 'cartRemove'])-
 Route::post('/ventas/carrito/vaciar', [SistemaController::class, 'cartClear'])->name('sales.cart.clear');
 Route::post('/ventas/carrito/opciones', [SistemaController::class, 'cartOptions'])->name('sales.cart.options');
 Route::post('/ventas/registrar', [SistemaController::class, 'registerSale'])->name('sales.register');
+Route::post('/ventas/abono', [SistemaController::class, 'saveSaleAbono'])->name('sales.abono');
+Route::get('/ventas/factura/{id}', [SistemaController::class, 'saleInvoice'])->name('sales.invoice');
 
 // Módulo 4: Clientes
 Route::get('/clientes', [SistemaController::class, 'customers'])->name('customers');
@@ -37,6 +39,7 @@ Route::post('/clientes/eliminar', [SistemaController::class, 'deleteCustomer'])-
 Route::get('/proveedores', [SistemaController::class, 'suppliers'])->name('suppliers');
 Route::post('/proveedores/guardar', [SistemaController::class, 'saveSupplier'])->name('suppliers.save');
 Route::post('/proveedores/pagar', [SistemaController::class, 'paySupplier'])->name('suppliers.pay');
+Route::post('/proveedores/abono', [SistemaController::class, 'saveSupplierAbono'])->name('suppliers.abono');
 
 // Módulo 6: Gastos operativos
 Route::get('/gastos', [SistemaController::class, 'expenses'])->name('expenses');
